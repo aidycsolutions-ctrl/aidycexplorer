@@ -104,7 +104,7 @@ además `gtksink` (`gst-plugin-gtk` en Arch, `gstreamer1.0-gtk3` en Debian).
 ### Desarrollo
 
 Este repositorio es la única copia del código. AidyCOS no lo lleva dentro: al instalar o
-actualizar el perfil descarga `main` de aquí, como hace con la barra Jugoo.
+actualizar el perfil descarga el `.tar.gz` de la última release.
 
 ```bash
 cargo run -- ~/Descargas
