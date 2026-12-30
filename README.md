@@ -1,6 +1,6 @@
 # AidyCExplorer
 
-Explorador de archivos ligero y moderno para Linux, escrito en Rust con GTK 3. Nació en AidyCOS, pero
+Explorador de archivos ligero y moderno para Linux, escrito en Rust con GTK 4. Nació en AidyCOS, pero
 funciona en cualquier distribución y se distribuye por separado.
 
 - Lugares habituales (inicio, escritorio, documentos, descargas) y discos montados.
@@ -81,7 +81,7 @@ Deja en `dist/`:
 - `aidycexplorer_<versión>_amd64.deb` para Debian, Ubuntu, Linux Mint y derivadas:
 
   ```bash
-  sudo apt install ./aidycexplorer_2.0.0_amd64.deb
+  sudo apt install ./aidycexplorer_2.1.0_amd64.deb
   ```
 
   Instala también GTK, GStreamer y (recomendado) sus complementos para el reproductor.
@@ -90,8 +90,8 @@ Deja en `dist/`:
 - `aidycexplorer-<versión>-x86_64.tar.gz` para cualquier Linux (Fedora, Arch, openSUSE…):
 
   ```bash
-  tar xf aidycexplorer-2.0.0-x86_64.tar.gz
-  cd aidycexplorer-2.0.0-x86_64
+  tar xf aidycexplorer-2.1.0-x86_64.tar.gz
+  cd aidycexplorer-2.1.0-x86_64
   ./install.sh            # solo tu usuario, en ~/.local (sin sudo)
   ./install.sh --system   # todos los usuarios, en /opt/aidyc (pide sudo)
   ./install.sh --default  # además, que abra las carpetas por defecto
@@ -101,14 +101,25 @@ Deja en `dist/`:
   El instalador deja una copia en `~/.local/share/aidycexplorer/uninstall.sh`
   (o en `/opt/aidyc/aidycexplorer/` con `--system`).
 
-Requisitos: GTK 3 y GStreamer. Sin el complemento `playbin` (gst-plugins-base) los audios y
+Requisitos: GTK 4.12 o superior y GStreamer. Sin el complemento `playbin` (gst-plugins-base) los audios y
 videos se abren con la aplicación del sistema; para ver video dentro del reproductor hace falta
-además `gtksink` (`gst-plugin-gtk` en Arch, `gstreamer1.0-gtk3` en Debian).
+además `gtk4paintablesink` (`gst-plugin-gtk4` en Arch, `gstreamer1.0-gtk4` en Debian).
 
 ### Desarrollo
 
 Este repositorio es la única copia del código. AidyCOS no lo lleva dentro: al instalar o
 actualizar el perfil descarga `main` de aquí, como hace con la barra Jugoo.
+
+Para compilar tus cambios y reemplazar la versión que tienes instalada, desde esta carpeta:
+
+```bash
+./install.sh             # compila y reemplaza ~/.local/bin/aidycexplorer
+./install.sh --no-deps   # lo mismo, sin instalar dependencias (no pide sudo)
+```
+
+El atajo `Super+E` usa la versión nueva en cuanto cierres las ventanas abiertas del explorador.
+
+Para probar sin instalar nada:
 
 ```bash
 cargo run -- ~/Descargas
@@ -116,7 +127,7 @@ cargo test
 ./publicar.sh   # subir main y crear la release de la versión actual
 ```
 
-Para compilar hacen falta las cabeceras de GTK 3 y GStreamer (`libgtk-3-dev` y
+Para compilar hacen falta las cabeceras de GTK 4 y GStreamer (`libgtk-4-dev` y
 `libgstreamer1.0-dev` en Debian). `make-icons.py` solo se usa para regenerar los iconos.
 
 Licencia MIT (ver `LICENSE`).

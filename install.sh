@@ -65,38 +65,40 @@ install_deps() {
   if command -v apt-get >/dev/null 2>&1; then
     say "Instalando dependencias (apt)…"
     $SUDO apt-get update -qq || true
-    [[ "$BUILD" == 1 ]] && build=(build-essential pkg-config libgtk-3-dev libgstreamer1.0-dev)
-    $SUDO apt-get install -y libgtk-3-0 libgstreamer1.0-0 gstreamer1.0-plugins-base \
-      gstreamer1.0-gtk3 gstreamer1.0-plugins-good "${build[@]}" || true
+    [[ "$BUILD" == 1 ]] && build=(build-essential pkg-config libgtk-4-dev libgstreamer1.0-dev)
+    $SUDO apt-get install -y libgtk-4-1 libgstreamer1.0-0 gstreamer1.0-plugins-base \
+      gstreamer1.0-plugins-good "${build[@]}" || true
     # Aparte: si la distribución no tiene uno de estos, no debe impedir lo demás.
+    $SUDO apt-get install -y gstreamer1.0-gtk4 || true
     $SUDO apt-get install -y libarchive-tools bzip2 xz-utils || true
     $SUDO apt-get install -y 7zip || $SUDO apt-get install -y p7zip-full || true
     $SUDO apt-get install -y gvfs udisks2 || true
   elif command -v dnf >/dev/null 2>&1; then
     say "Instalando dependencias (dnf)…"
-    [[ "$BUILD" == 1 ]] && build=(gcc pkgconf-pkg-config gtk3-devel gstreamer1-devel)
-    $SUDO dnf install -y gtk3 gstreamer1-plugins-base gstreamer1-plugins-good \
-      gstreamer1-plugins-good-gtk "${build[@]}" || true
+    [[ "$BUILD" == 1 ]] && build=(gcc pkgconf-pkg-config gtk4-devel gstreamer1-devel)
+    $SUDO dnf install -y gtk4 gstreamer1-plugins-base gstreamer1-plugins-good "${build[@]}" || true
+    $SUDO dnf install -y gstreamer1-plugin-gtk4 || true
     $SUDO dnf install -y bsdtar bzip2 xz || true
     $SUDO dnf install -y 7zip || $SUDO dnf install -y p7zip-plugins || true
     $SUDO dnf install -y gvfs udisks2 || true
   elif command -v pacman >/dev/null 2>&1; then
     say "Instalando dependencias (pacman)…"
     [[ "$BUILD" == 1 ]] && build=(base-devel)
-    $SUDO pacman -S --needed --noconfirm gtk3 gst-plugins-base gst-plugins-good gst-plugin-gtk "${build[@]}" || true
+    $SUDO pacman -S --needed --noconfirm gtk4 gst-plugins-base gst-plugins-good gst-plugin-gtk4 "${build[@]}" || true
     $SUDO pacman -S --needed --noconfirm libarchive bzip2 xz || true
     $SUDO pacman -S --needed --noconfirm 7zip || true
     $SUDO pacman -S --needed --noconfirm gvfs udisks2 || true
   elif command -v zypper >/dev/null 2>&1; then
     say "Instalando dependencias (zypper)…"
-    [[ "$BUILD" == 1 ]] && build=(gcc pkgconf-pkg-config gtk3-devel gstreamer-devel)
-    $SUDO zypper --non-interactive install libgtk-3-0 gstreamer-plugins-base \
-      gstreamer-plugins-good gstreamer-plugins-good-gtk "${build[@]}" || true
+    [[ "$BUILD" == 1 ]] && build=(gcc pkgconf-pkg-config gtk4-devel gstreamer-devel)
+    $SUDO zypper --non-interactive install libgtk-4-1 gstreamer-plugins-base \
+      gstreamer-plugins-good "${build[@]}" || true
+    $SUDO zypper --non-interactive install gstreamer-plugin-gtk4 || true
     $SUDO zypper --non-interactive install bsdtar bzip2 xz || true
     $SUDO zypper --non-interactive install 7zip || true
     $SUDO zypper --non-interactive install gvfs udisks2 || true
   else
-    warn "Gestor de paquetes no reconocido. Instala a mano GTK 3 y GStreamer (bsdtar y 7zip para extraer comprimidos; gvfs y udisks2 para los discos)."
+    warn "Gestor de paquetes no reconocido. Instala a mano GTK 4 y GStreamer (bsdtar y 7zip para extraer comprimidos; gvfs y udisks2 para los discos)."
   fi
 }
 
@@ -117,7 +119,7 @@ else
   BINARY="$SRC/aidycexplorer"
 fi
 "$BINARY" --version >/dev/null || {
-  echo "El programa no arranca aquí: faltan GTK 3 o GStreamer, o se compiló en un sistema más nuevo." >&2
+  echo "El programa no arranca aquí: faltan GTK 4.12 o GStreamer, o se compiló en un sistema más nuevo." >&2
   exit 1
 }
 

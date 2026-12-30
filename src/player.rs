@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use gst::prelude::*;
 use gstreamer as gst;
+use gtk::gdk::{self, Key};
 use gtk::glib::{self, clone, ControlFlow, Propagation};
 use gtk::prelude::*;
-use gtk::{gdk, gdk_pixbuf};
 
 use crate::fs::{format_clock, media_kind, media_playlist, uri_of, Media};
-use crate::ui::{icon_button, run_dialog, style_dialog};
+use crate::ui::{icon_button, popover_has_focus, Answer, Dialog};
 
 const SEEK_STEP: f64 = 5.0;
 
@@ -37,7 +37,7 @@ struct Player {
     full_button: gtk::Button,
     seek: gtk::Scale,
     time_label: gtk::Label,
-    volume: gtk::VolumeButton,
+    volume: gtk::ScaleButton,
     playlist: RefCell<Vec<PathBuf>>,
     index: Cell<usize>,
     duration: Cell<Option<f64>>,
@@ -76,33 +76,46 @@ impl Player {
         gst::init().ok()?;
         let playbin = gst::ElementFactory::make("playbin").build().ok()?;
 
-        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let window = gtk::Window::new();
         window.set_default_size(820, 520);
-        window.style_context().add_class("aidycexplorer");
+        window.add_css_class("aidycexplorer");
 
         // El vídeo, o la carátula o una nota si es audio.
         let stage = gtk::Stack::new();
+        stage.set_vexpand(true);
         let mut video_area = None;
-        if let Ok(sink) = gst::ElementFactory::make("gtksink").build() {
-            let frame = gtk::EventBox::new();
-            frame.add(&sink.property::<gtk::Widget>("widget"));
+        if let Ok(sink) = gst::ElementFactory::make("gtk4paintablesink").build() {
+            let picture =
+                gtk::Picture::for_paintable(&sink.property::<gdk::Paintable>("paintable"));
             playbin.set_property("video-sink", &sink);
-            stage.add_named(&frame, "video");
-            video_area = Some(frame);
+            stage.add_named(&picture, Some("video"));
+            video_area = Some(picture);
         }
         let cover = gtk::Image::new();
         let audio_title = gtk::Label::new(None);
-        audio_title.set_line_wrap(true);
+        audio_title.set_wrap(true);
         audio_title.set_justify(gtk::Justification::Center);
         let audio_box = gtk::Box::new(gtk::Orientation::Vertical, 16);
         audio_box.set_valign(gtk::Align::Center);
-        audio_box.pack_start(&cover, false, false, 0);
-        audio_box.pack_start(&audio_title, false, false, 0);
-        stage.add_named(&audio_box, "audio");
+        audio_box.append(&cover);
+        audio_box.append(&audio_title);
+        stage.add_named(&audio_box, Some("audio"));
 
         let seek = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 1.0);
         seek.set_draw_value(false);
-        let volume = gtk::VolumeButton::new();
+        seek.set_hexpand(true);
+        let volume = gtk::ScaleButton::new(
+            0.0,
+            1.0,
+            0.02,
+            &[
+                "audio-volume-muted-symbolic",
+                "audio-volume-high-symbolic",
+                "audio-volume-low-symbolic",
+                "audio-volume-medium-symbolic",
+            ],
+        );
+        volume.set_tooltip_text(Some("Volumen"));
         volume.set_value(1.0);
 
         let player = Rc::new(Self {
@@ -132,20 +145,19 @@ impl Player {
         Some(player)
     }
 
-    fn build(self: &Rc<Self>, video_area: Option<gtk::EventBox>) {
-        self.controls.set_border_width(8);
-        self.controls.style_context().add_class("explorer-toolbar");
+    fn build(self: &Rc<Self>, video_area: Option<gtk::Picture>) {
+        self.controls.add_css_class("explorer-toolbar");
         for button in [&self.prev_button, &self.play_button, &self.next_button] {
-            self.controls.pack_start(button, false, false, 0);
+            self.controls.append(button);
         }
-        self.controls.pack_start(&self.seek, true, true, 0);
-        self.controls.pack_start(&self.time_label, false, false, 0);
-        self.controls.pack_start(&self.volume, false, false, 0);
-        self.controls.pack_start(&self.full_button, false, false, 0);
+        self.controls.append(&self.seek);
+        self.controls.append(&self.time_label);
+        self.controls.append(&self.volume);
+        self.controls.append(&self.full_button);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        root.pack_start(&self.stage, true, true, 0);
-        root.pack_start(&self.controls, false, false, 0);
-        self.window.add(&root);
+        root.append(&self.stage);
+        root.append(&self.controls);
+        self.window.set_child(Some(&root));
 
         let actions: [(&gtk::Button, Action); 4] = [
             (&self.play_button, Self::toggle),
@@ -176,28 +188,30 @@ impl Player {
             move |_, _| this.apply_volume()
         ));
         if let Some(area) = video_area {
-            area.connect_button_press_event(clone!(
+            let click = gtk::GestureClick::new();
+            click.connect_pressed(clone!(
                 #[weak(rename_to = this)]
                 self,
-                #[upgrade_or]
-                Propagation::Proceed,
-                move |_, event| {
-                    match event.event_type() {
-                        gdk::EventType::DoubleButtonPress => this.toggle_fullscreen(),
-                        gdk::EventType::ButtonPress if event.button() == 1 => this.toggle(),
-                        _ => {}
+                move |_, presses, _, _| {
+                    // El segundo clic deshace la pausa del primero.
+                    this.toggle();
+                    if presses == 2 {
+                        this.toggle_fullscreen();
                     }
-                    Propagation::Stop
                 }
             ));
+            area.add_controller(click);
         }
-        self.window.connect_key_press_event(clone!(
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(clone!(
             #[weak(rename_to = this)]
             self,
             #[upgrade_or]
             Propagation::Proceed,
-            move |_, event| this.on_key(event)
+            move |_, key, _, _| this.on_key(key)
         ));
+        self.window.add_controller(keys);
         let watch = self.playbin.bus().and_then(|bus| {
             bus.add_watch_local(clone!(
                 #[weak(rename_to = this)]
@@ -225,9 +239,11 @@ impl Player {
                 }
             ),
         )));
-        self.window.connect_destroy(clone!(
+        self.window.connect_close_request(clone!(
             #[weak(rename_to = this)]
             self,
+            #[upgrade_or]
+            Propagation::Proceed,
             move |_| {
                 if let Some(timer) = this.timer.take() {
                     timer.remove();
@@ -235,9 +251,9 @@ impl Player {
                 this.watch.take();
                 let _ = this.playbin.set_state(gst::State::Null);
                 PLAYER.set(None);
+                Propagation::Proceed
             }
         ));
-        self.window.show_all();
     }
 
     // --- Reproducción -------------------------------------------------------
@@ -256,8 +272,7 @@ impl Player {
         self.duration.set(None);
         self.seek.set_range(0.0, 1.0);
         self.seek.set_value(0.0);
-        self.cover
-            .set_from_icon_name(Some("audio-x-generic"), gtk::IconSize::Dialog);
+        self.cover.set_icon_name(Some("audio-x-generic"));
         self.cover.set_pixel_size(160);
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         self.audio_title.set_markup(&format!(
@@ -273,7 +288,8 @@ impl Player {
             self.toggle_fullscreen();
         }
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        self.window.set_title(&format!("{name} — AidyCExplorer"));
+        self.window
+            .set_title(Some(&format!("{name} — AidyCExplorer")));
         self.prev_button.set_sensitive(self.index.get() > 0);
         self.next_button.set_sensitive(self.has_next());
         self.playbin.set_property("uri", uri_of(&path));
@@ -294,10 +310,7 @@ impl Player {
         } else {
             ("media-playback-start-symbolic", "Reproducir (Espacio)")
         };
-        self.play_button.set_image(Some(&gtk::Image::from_icon_name(
-            Some(icon),
-            gtk::IconSize::Button,
-        )));
+        self.play_button.set_icon_name(icon);
         self.play_button.set_tooltip_text(Some(tooltip));
     }
 
@@ -372,13 +385,7 @@ impl Player {
                 self.set_playing(false);
                 // Un fallo suele traer varios errores seguidos: al parar se descarta el resto.
                 let _ = self.playbin.set_state(gst::State::Null);
-                // Fuera del aviso del bus: el diálogo abre su propio bucle.
-                let text = error.error().to_string();
-                glib::idle_add_local_once(clone!(
-                    #[weak(rename_to = this)]
-                    self,
-                    move || this.show_error(&text)
-                ));
+                self.show_error(error.error().message());
             }
             gst::MessageView::StateChanged(change)
                 if change.current() == gst::State::Playing
@@ -400,7 +407,8 @@ impl Player {
             }
             gst::MessageView::Tag(tag) => {
                 if let Some(cover) = cover_from(&tag.tags()) {
-                    self.cover.set_from_pixbuf(Some(&cover));
+                    self.cover.set_paintable(Some(&cover));
+                    self.cover.set_pixel_size(240);
                 }
             }
             _ => {}
@@ -414,19 +422,16 @@ impl Player {
 
     fn show_error(&self, text: &str) {
         let name = self.current();
-        let dialog = gtk::MessageDialog::new(
-            Some(&self.window),
-            gtk::DialogFlags::empty(),
-            gtk::MessageType::Error,
-            gtk::ButtonsType::Close,
-            &format!(
-                "No se puede reproducir {}",
-                name.file_name().unwrap_or_default().to_string_lossy()
-            ),
+        let name = name.file_name().unwrap_or_default().to_string_lossy();
+        let dialog = Dialog::message(
+            &self.window,
+            &format!("No se puede reproducir {name}"),
+            text,
         );
-        style_dialog(&dialog);
-        dialog.set_secondary_text(Some(text));
-        run_dialog(&dialog);
+        dialog.button("Cerrar", "", Answer::Cancel);
+        glib::spawn_future_local(async move {
+            dialog.run().await;
+        });
     }
 
     // --- Ventana ------------------------------------------------------------
@@ -442,8 +447,11 @@ impl Player {
         }
     }
 
-    fn on_key(self: &Rc<Self>, event: &gdk::EventKey) -> Propagation {
-        let key = event.keyval().name().unwrap_or_default();
+    fn on_key(self: &Rc<Self>, key: Key) -> Propagation {
+        if popover_has_focus(&self.window) {
+            return Propagation::Proceed;
+        }
+        let key = key.name().unwrap_or_default();
         match key.as_str() {
             "space" | "k" | "K" => self.toggle(),
             "Left" => self.seek_to(self.position() - SEEK_STEP),
@@ -459,7 +467,7 @@ impl Player {
     }
 }
 
-fn cover_from(tags: &gst::TagList) -> Option<gdk_pixbuf::Pixbuf> {
+fn cover_from(tags: &gst::TagList) -> Option<gdk::Texture> {
     let sample = tags
         .get::<gst::tags::Image>()
         .map(|value| value.get())
@@ -468,16 +476,5 @@ fn cover_from(tags: &gst::TagList) -> Option<gdk_pixbuf::Pixbuf> {
                 .map(|value| value.get())
         })?;
     let data = sample.buffer()?.map_readable().ok()?;
-    let loader = gdk_pixbuf::PixbufLoader::new();
-    let written = loader.write(&data);
-    let closed = loader.close();
-    written.and(closed).ok()?;
-    let image = loader.pixbuf()?;
-    let scale = 240.0 / f64::from(image.width().max(image.height()));
-    let side = |length: i32| ((f64::from(length) * scale) as i32).max(1);
-    image.scale_simple(
-        side(image.width()),
-        side(image.height()),
-        gdk_pixbuf::InterpType::Bilinear,
-    )
+    gdk::Texture::from_bytes(&glib::Bytes::from(data.as_slice())).ok()
 }

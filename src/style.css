@@ -92,7 +92,8 @@
     padding: 0 10px;
     caret-color: @ax_cyan;
 }
-.aidycexplorer entry image { color: @ax_muted; }
+.aidycexplorer entry image { color: @ax_muted; margin-right: 6px; }
+.aidycexplorer entry placeholder { color: @ax_muted; }
 .aidycexplorer entry:focus { border-color: @ax_cyan; box-shadow: inset 0 0 0 1px @ax_cyan; }
 .aidycexplorer entry selection { background-color: @ax_select_focus; color: #FFFFFF; }
 
@@ -107,6 +108,7 @@
     background-color: transparent;
     border-color: transparent;
     color: @ax_muted;
+    min-width: 0;
     min-height: 26px;
     margin: 2px 0;
     padding: 0 8px;
@@ -133,6 +135,7 @@
     padding: 7px 10px;
     border-radius: 8px;
     color: @ax_ink;
+    background: none;
     outline: none;
 }
 .explorer-sidebar row image { color: @ax_muted; }
@@ -154,20 +157,33 @@
 }
 
 /* Lista e iconos */
-.aidycexplorer treeview.view, .aidycexplorer iconview.view {
+.aidycexplorer columnview, .aidycexplorer listview, .aidycexplorer gridview {
     background-color: @ax_bg;
     color: @ax_ink;
 }
-.aidycexplorer treeview.view:selected,
-.aidycexplorer iconview.view:selected {
+.aidycexplorer listview > row { border: none; }
+.aidycexplorer listview > row > cell { padding: 5px 8px; border: none; }
+.aidycexplorer listview > row > cell:first-child { padding-left: 10px; }
+.aidycexplorer label.cell-text { color: @ax_muted; }
+.aidycexplorer gridview { padding: 10px; }
+.aidycexplorer gridview > child { padding: 8px; margin: 3px; border-radius: 10px; }
+.aidycexplorer listview > row:hover, .aidycexplorer gridview > child:hover { background-color: @ax_surface; }
+.aidycexplorer listview > row:selected, .aidycexplorer gridview > child:selected {
     background-color: @ax_select;
     color: #FFFFFF;
 }
-.aidycexplorer treeview.view:selected:focus,
-.aidycexplorer iconview.view:selected:focus { background-color: @ax_select_focus; }
-.aidycexplorer iconview.view:selected { border-radius: 10px; }
-.aidycexplorer treeview.view.dnd { border: 2px solid @ax_cyan; }
-.aidycexplorer treeview header button {
+.aidycexplorer listview:focus-within > row:selected,
+.aidycexplorer gridview:focus-within > child:selected { background-color: @ax_select_focus; }
+.aidycexplorer listview > row:focus-visible, .aidycexplorer gridview > child:focus-visible {
+    outline: 1px solid @ax_cyan;
+    outline-offset: -1px;
+}
+.aidycexplorer .drop-here { box-shadow: inset 0 0 0 2px @ax_cyan; }
+.aidycexplorer rubberband { background-color: alpha(@ax_cyan, 0.15); border: 1px solid @ax_cyan; }
+/* La casilla de destino ya va marcada: no hace falta un marco en toda la vista. */
+.aidycexplorer stack:drop(active) { box-shadow: none; }
+.aidycexplorer columnview > header { background-color: @ax_bg; }
+.aidycexplorer columnview > header > button {
     background-color: @ax_bg;
     color: @ax_muted;
     border: none;
@@ -177,11 +193,15 @@
     padding: 6px 10px;
     font-weight: bold;
 }
-.aidycexplorer treeview header button:hover { background-color: @ax_surface; color: @ax_ink; }
-.aidycexplorer treeview header button:not(:last-child) { border-right: 1px solid @ax_border; }
+.aidycexplorer columnview > header > button label { color: inherit; }
+.aidycexplorer columnview > header > button:hover { background-color: @ax_surface; color: @ax_ink; }
+.aidycexplorer columnview > header > button:not(:last-child) { border-right: 1px solid @ax_border; }
+
+.aidycexplorer columnview sort-indicator { min-width: 16px; min-height: 16px; }
+.aidycexplorer columnview sort-indicator.ascending { -gtk-icon-source: -gtk-icontheme("pan-down-symbolic"); }
+.aidycexplorer columnview sort-indicator.descending { -gtk-icon-source: -gtk-icontheme("pan-up-symbolic"); }
 
 /* Estado vacío */
-.explorer-empty { background-color: @ax_bg; }
 .explorer-empty image { color: @ax_faint; }
 .explorer-empty .empty-title { font-size: 1.25em; font-weight: bold; }
 .explorer-empty .empty-hint { color: @ax_muted; }
@@ -221,12 +241,12 @@
     min-height: 6px;
     padding: 0;
 }
-.aidycexplorer levelbar block.filled { background-color: @ax_cyan; border: none; border-radius: 3px; }
+.aidycexplorer levelbar block.filled { background-image: none; background-color: @ax_cyan; border: none; border-radius: 3px; }
 .aidycexplorer levelbar block.filled.full { background-color: @ax_danger; }
 .aidycexplorer levelbar block.empty { background-color: transparent; border: none; }
 
 /* Separadores, barras de desplazamiento y deslizadores */
-.aidycexplorer paned > separator { background-color: @ax_border; background-image: none; }
+.aidycexplorer paned > separator { background-color: @ax_border; background-image: none; min-width: 1px; margin: 0; padding: 0; border: none; }
 .aidycexplorer scrollbar { background-color: transparent; border: none; }
 .aidycexplorer scrollbar slider {
     background-color: #3A4E5A;
@@ -234,10 +254,11 @@
     border-radius: 8px;
     min-width: 6px;
     min-height: 6px;
+    margin: 0;
 }
 .aidycexplorer scrollbar slider:hover { background-color: #50697A; }
 .aidycexplorer scale trough { background-color: @ax_raised; border: none; border-radius: 4px; min-height: 6px; }
-.aidycexplorer scale highlight { background-color: @ax_cyan; border: none; border-radius: 4px; }
+.aidycexplorer scale highlight { background-color: @ax_cyan; border: none; margin: 0; border-radius: 4px; }
 .aidycexplorer scale slider {
     background-image: none;
     background-color: @ax_ink;
@@ -249,7 +270,9 @@
 }
 
 /* Diálogos */
-.aidycexplorer.explorer-dialog box.dialog-vbox { padding: 4px; }
+.dialog-body { padding: 16px; }
+.dialog-body label.dialog-text { font-weight: bold; }
+.dialog-body label.dialog-detail { color: @ax_muted; }
 .aidycexplorer checkbutton check {
     background-image: none;
     background-color: @ax_field;
@@ -258,38 +281,39 @@
     color: @ax_cyan_ink;
 }
 .aidycexplorer checkbutton check:checked { background-color: @ax_cyan; border-color: @ax_cyan; }
-.aidycexplorer.explorer-dialog treeview.view { background-color: @ax_field; padding: 6px 8px; }
+.aidycexplorer.explorer-dialog gridview { background-color: @ax_field; }
 .aidycexplorer.explorer-dialog list { background-color: @ax_field; }
-.aidycexplorer.explorer-dialog list row { padding: 6px 10px; color: @ax_ink; }
+.aidycexplorer.explorer-dialog list row { padding: 6px 10px; color: @ax_ink; background: none; }
 .aidycexplorer.explorer-dialog list row:hover { background-color: @ax_hover; }
 .aidycexplorer.explorer-dialog list row:selected { background-color: @ax_select; color: #FFFFFF; }
 .aidycexplorer.explorer-dialog scrolledwindow { border: 1px solid @ax_border; border-radius: 8px; }
 
-/* Diálogo para elegir un archivo */
-.aidycexplorer placessidebar, .aidycexplorer placessidebar list { background-color: @ax_surface; }
-.aidycexplorer placessidebar row:hover { background-color: @ax_hover; }
-.aidycexplorer placessidebar row:selected { background-color: @ax_select; }
-.aidycexplorer placessidebar image { color: @ax_muted; }
-.aidycexplorer filechooser #pathbarbox { background-color: @ax_surface; }
-
 /* Menú contextual */
-menu.explorer-menu, .explorer-menu menu {
+popover.explorer-menu > contents {
     background-color: @ax_surface;
     border: 1px solid @ax_border;
+    border-radius: 10px;
     padding: 6px;
+    color: @ax_ink;
 }
-menu.explorer-menu menuitem {
+popover.explorer-menu modelbutton, popover.explorer-menu button.danger {
+    background: none;
+    border: none;
+    box-shadow: none;
     color: @ax_ink;
     padding: 6px 14px;
     min-height: 20px;
     border-radius: 6px;
+    font-weight: normal;
 }
-menu.explorer-menu menuitem label { color: @ax_ink; }
-menu.explorer-menu menuitem accelerator { color: @ax_muted; }
-menu.explorer-menu menuitem:hover { background-color: @ax_select; }
-menu.explorer-menu menuitem:hover label { color: #FFFFFF; }
-menu.explorer-menu menuitem.danger label { color: #FF8A8A; }
-menu.explorer-menu menuitem.danger:hover { background-color: @ax_danger; }
-menu.explorer-menu menuitem.danger:hover label { color: #FFFFFF; }
-menu.explorer-menu menuitem:disabled label { color: @ax_faint; }
-menu.explorer-menu separator { background-color: @ax_border; margin: 4px 6px; min-height: 1px; }
+popover.explorer-menu label { color: inherit; }
+popover.explorer-menu accelerator, popover.explorer-menu .accelerator { color: @ax_muted; opacity: 1; }
+popover.explorer-menu modelbutton:hover, popover.explorer-menu modelbutton:focus { background-color: @ax_select; color: #FFFFFF; }
+popover.explorer-menu button.danger { color: #FF8A8A; }
+popover.explorer-menu button.danger:hover, popover.explorer-menu button.danger:focus { background-color: @ax_danger; color: #FFFFFF; }
+popover.explorer-menu button.danger:hover .accelerator, popover.explorer-menu button.danger:focus .accelerator { color: #FFFFFF; }
+popover.explorer-menu modelbutton:disabled { color: @ax_faint; }
+popover.explorer-menu separator { background-color: @ax_border; margin: 4px 6px; min-height: 1px; }
+
+/* Volumen del reproductor */
+.aidycexplorer popover > contents { background-color: @ax_surface; border: 1px solid @ax_border; }

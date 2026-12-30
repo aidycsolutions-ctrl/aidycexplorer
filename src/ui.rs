@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use gtk::gdk::{DragAction, ModifierType};
+use gtk::gdk::{DragAction, Key, ModifierType};
 use gtk::gdk_pixbuf::Pixbuf;
 use gtk::gio::{self, prelude::*};
 use gtk::glib::{self, clone, Propagation};
 use gtk::prelude::*;
-use gtk::{gdk, pango};
+use gtk::{gdk, graphene, pango};
 
 use crate::archives;
 use crate::disks;
@@ -26,21 +26,9 @@ use crate::settings::{self, Section};
 use crate::sizes::FolderSizer;
 use crate::wallpaper;
 
-const MUTED: &str = "#9DB0B9"; // ax_muted de style.css
-
-// Columnas del ListStore; la fila N es `entries[N]`.
-const COL_ICON: u32 = 0;
-const COL_NAME: u32 = 1;
-const COL_SIZE: u32 = 2;
-const COL_MTIME: u32 = 3;
-const COL_KIND: u32 = 4;
-const COL_PIXBUF: u32 = 5;
-
 const LIST_ICON: i32 = 24;
 const ICON_VIEW_SIZE: i32 = 64;
 const THUMB_SIZE: i32 = 80;
-/// Separación mínima entre columnas de iconos.
-const ICON_GAP: i32 = 6;
 /// Se usa la primera instalada, si `$TERMINAL` no dice otra; todas abren en la carpeta
 /// desde la que se lanzan.
 const TERMINALS: [&str; 9] = [
@@ -127,10 +115,15 @@ struct History {
 
 struct Explorer {
     window: gtk::Window,
-    store: gtk::ListStore,
-    list_view: gtk::TreeView,
-    icon_view: gtk::IconView,
-    columns: Vec<(Sort, gtk::TreeViewColumn)>,
+    /// Los nombres de `entries`, en el mismo orden: la fila N es `entries[N]`.
+    names: gtk::StringList,
+    selection: gtk::MultiSelection,
+    list_view: gtk::ColumnView,
+    icon_view: gtk::GridView,
+    columns: Vec<(Sort, gtk::ColumnViewColumn)>,
+    /// La última etiqueta de tamaño que mostró cada fila.
+    size_labels: RefCell<HashMap<u32, gtk::Label>>,
+    thumbnails: RefCell<HashMap<PathBuf, gdk::Texture>>,
     view_stack: gtk::Stack,
     places: gtk::ListBox,
 
@@ -173,8 +166,6 @@ struct Explorer {
     sizer: FolderSizer,
     location: RefCell<Location>,
     entries: RefCell<Vec<DirEntry>>,
-    /// GTK 3 no guarda los gestos: sin esto dejaría de funcionar.
-    places_click: gtk::GestureMultiPress,
     place_rows: RefCell<Vec<Place>>,
     /// Deja de avisar si nadie lo guarda.
     volumes: gio::VolumeMonitor,
@@ -195,69 +186,83 @@ struct Explorer {
     prefix: RefCell<String>,
     prefix_time: Cell<Instant>,
     prefix_button: gtk::Button,
-    press_path: RefCell<Option<gtk::TreePath>>,
-    drop_dest: RefCell<Option<Location>>,
+    drag_source: gtk::DragSource,
+    /// La carpeta marcada mientras se arrastra algo por encima.
+    drop_row: RefCell<Option<gtk::Widget>>,
     /// La selección o los botones cambian por código, no por el usuario.
     syncing: Cell<bool>,
     details_wanted: Cell<bool>,
     details_forced: Cell<bool>,
     layout_width: Cell<i32>,
-    icons: RefCell<HashMap<(String, i32), Option<Pixbuf>>>,
 }
 
 pub fn run(argument: Option<&OsStr>) {
     install_style();
-    if let Some(icon) = logo_pixbuf(256) {
-        gtk::Window::set_default_icon(&icon);
-    }
+    gtk::Window::set_default_icon_name("aidycexplorer");
     let explorer = Explorer::new();
     let last = explorer.restore_settings();
     let (location, select) = fs::resolve_start(argument.or(last.as_deref().map(OsStr::new)));
     explorer.navigate(location, select);
-    explorer.window.show_all();
     explorer
         .preview_box
         .set_visible(explorer.details_wanted.get());
-    explorer.window.connect_destroy(clone!(
+    let main = glib::MainLoop::new(None, false);
+    // `destroy` no sirve: espera a que nadie guarde la ventana, y la guarda `Explorer`.
+    explorer.window.connect_close_request(clone!(
         #[weak]
         explorer,
+        #[strong]
+        main,
+        #[upgrade_or]
+        Propagation::Proceed,
         move |_| {
             explorer.sizer.close();
             explorer.stop_extractions();
             // Cerrar el explorador no corta la música: se sale al cerrar el reproductor.
             match player::window() {
                 Some(player) => {
-                    player.connect_destroy(|_| gtk::main_quit());
+                    let main = main.clone();
+                    player.connect_close_request(move |_| {
+                        main.quit();
+                        Propagation::Proceed
+                    });
                 }
-                None => gtk::main_quit(),
+                None => main.quit(),
             }
+            Propagation::Proceed
         }
     ));
-    gtk::main();
+    explorer.window.present();
+    explorer.focus_view();
+    main.run();
+}
+
+fn display() -> gdk::Display {
+    gdk::Display::default().expect("GTK ya se inició")
+}
+
+fn icon_theme() -> gtk::IconTheme {
+    gtk::IconTheme::for_display(&display())
 }
 
 fn install_style() {
-    prefer_aidycos_icons();
+    let settings = gtk::Settings::for_display(&display());
+    prefer_aidycos_icons(&settings);
+    disable_hinting(&settings);
     let css = gtk::CssProvider::new();
-    css.load_from_data(include_bytes!("style.css"))
-        .expect("style.css no es válido");
-    if let Some(screen) = gdk::Screen::default() {
-        gtk::StyleContext::add_provider_for_screen(
-            &screen,
-            &css,
-            gtk::STYLE_PROVIDER_PRIORITY_USER,
-        );
-    }
+    css.load_from_string(include_str!("style.css"));
+    gtk::style_context_add_provider_for_display(
+        &display(),
+        &css,
+        gtk::STYLE_PROVIDER_PRIORITY_USER,
+    );
 }
 
 /// Usa los iconos de AidyCOS si la sesión sigue con un tema antiguo; un tema moderno
 /// elegido por el usuario se respeta.
-fn prefer_aidycos_icons() {
-    let Some(settings) = gtk::Settings::default() else {
-        return;
-    };
+fn prefer_aidycos_icons(settings: &gtk::Settings) {
     let current = settings
-        .property::<Option<String>>("gtk-icon-theme-name")
+        .gtk_icon_theme_name()
         .unwrap_or_default()
         .to_lowercase();
     if !["", "tango", "hicolor", "gnome", "locolor"].contains(&current.as_str()) {
@@ -268,43 +273,54 @@ fn prefer_aidycos_icons() {
         "/usr/share/icons".into(),
     ] {
         if base.join("AidyCOS/index.theme").is_file() {
-            settings.set_property("gtk-icon-theme-name", "AidyCOS");
+            settings.set_gtk_icon_theme_name(Some("AidyCOS"));
             return;
         }
     }
 }
 
-// --- Piezas sueltas ---------------------------------------------------------
-
-fn logo_pixbuf(size: i32) -> Option<Pixbuf> {
-    let bytes = glib::Bytes::from_static(include_bytes!("../aidycexplorer.png"));
-    let stream = gio::MemoryInputStream::from_bytes(&bytes);
-    Pixbuf::from_stream_at_scale(&stream, size, size, true, gio::Cancellable::NONE).ok()
+/// Con el ajuste fino de las letras (hinting), GTK 4 deja píxeles sueltos del texto anterior
+/// al redibujar por GPU.
+fn disable_hinting(settings: &gtk::Settings) {
+    settings.set_gtk_xft_hinting(0);
+    // Desde GTK 4.16 lo anterior solo cuenta si las letras se ajustan «a mano».
+    let manual = settings
+        .find_property("gtk-font-rendering")
+        .and_then(|mode| glib::EnumClass::with_type(mode.value_type()))
+        .and_then(|modes| modes.to_value_by_nick("manual"));
+    if let Some(manual) = manual {
+        settings.set_property_from_value("gtk-font-rendering", &manual);
+    }
 }
 
-fn icon(name: &str, size: gtk::IconSize) -> gtk::Image {
-    gtk::Image::from_icon_name(Some(name), size)
+// --- Piezas sueltas ---------------------------------------------------------
+
+fn logo(size: i32) -> gtk::Image {
+    let bytes = glib::Bytes::from_static(include_bytes!("../aidycexplorer.png"));
+    let image = gtk::Image::new();
+    image.set_paintable(gdk::Texture::from_bytes(&bytes).ok().as_ref());
+    image.set_pixel_size(size);
+    image
 }
 
 pub fn icon_button(name: &str, tooltip: &str) -> gtk::Button {
-    let button = gtk::Button::new();
-    button.set_image(Some(&icon(name, gtk::IconSize::Button)));
+    let button = gtk::Button::from_icon_name(name);
     button.set_tooltip_text(Some(tooltip));
     button
 }
 
 fn icon_toggle(name: &str, tooltip: &str) -> gtk::ToggleButton {
     let button = gtk::ToggleButton::new();
-    button.set_image(Some(&icon(name, gtk::IconSize::Button)));
+    button.set_icon_name(name);
     button.set_tooltip_text(Some(tooltip));
     button
 }
 
 fn linked(buttons: &[&gtk::Widget]) -> gtk::Box {
     let group = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    group.style_context().add_class("linked");
+    group.add_css_class("linked");
     for button in buttons {
-        group.pack_start(*button, false, false, 0);
+        group.append(*button);
     }
     group
 }
@@ -312,57 +328,53 @@ fn linked(buttons: &[&gtk::Widget]) -> gtk::Box {
 fn left_label(text: &str, class: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(text));
     label.set_xalign(0.0);
-    label.style_context().add_class(class);
+    label.add_css_class(class);
     label
 }
 
-fn scrolled(child: &impl IsA<gtk::Widget>, horizontal: gtk::PolicyType) -> gtk::ScrolledWindow {
-    let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
-    scroll.set_policy(horizontal, gtk::PolicyType::Automatic);
-    scroll.add(child);
-    scroll
+/// Casilla de texto de una columna.
+fn text_cell(xalign: f32) -> gtk::Label {
+    let label = left_label("", "cell-text");
+    label.set_xalign(xalign);
+    label.set_ellipsize(pango::EllipsizeMode::End);
+    label
 }
 
-/// Reparte entre las columnas el hueco que GTK dejaría vacío a la derecha.
-fn fill_width(view: &gtk::IconView) {
-    view.set_column_spacing(ICON_GAP);
-    view.connect_size_allocate(|view, area| {
-        let Some(cell) = view.cell_rect(&row_path(0), None::<&gtk::CellRenderer>) else {
-            return;
-        };
-        let gap = column_gap(area.width() - 2 * IconViewExt::margin(view), cell.width());
-        if gap != view.column_spacing() {
-            // Dentro del reparto GTK ignoraría el cambio; con esta prioridad va antes de pintar.
-            let view = view.downgrade();
-            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
-                if let Some(view) = view.upgrade() {
-                    view.set_column_spacing(gap);
-                }
-                glib::ControlFlow::Break
-            });
-        }
-    });
+/// Icono y nombre, en fila para la lista o en columna para los iconos.
+fn named_cell(orientation: gtk::Orientation, spacing: i32) -> gtk::Box {
+    let cell = gtk::Box::new(orientation, spacing);
+    cell.append(&gtk::Image::new());
+    cell.append(&gtk::Label::new(None));
+    cell
 }
 
-fn column_gap(width: i32, cell: i32) -> i32 {
-    let columns = (width + ICON_GAP) / (cell + ICON_GAP).max(1);
-    if columns < 2 {
-        return ICON_GAP;
+fn icon_cell() -> gtk::Box {
+    let cell = named_cell(gtk::Orientation::Vertical, 6);
+    if let (Some(image), Some(label)) = cell_parts(cell.upcast_ref()) {
+        image.set_size_request(THUMB_SIZE, THUMB_SIZE);
+        label.set_justify(gtk::Justification::Center);
+        label.set_wrap(true);
+        label.set_wrap_mode(pango::WrapMode::WordChar);
+        label.set_lines(3);
+        label.set_ellipsize(pango::EllipsizeMode::End);
+        label.set_width_chars(13);
+        label.set_max_width_chars(13);
     }
-    (width - columns * cell) / (columns - 1)
+    cell
 }
 
-fn accept_files(widget: &impl IsA<gtk::Widget>, defaults: gtk::DestDefaults) {
-    widget.drag_dest_set(defaults, &[], DragAction::COPY | DragAction::MOVE);
-    widget.drag_dest_add_uri_targets();
+fn cell_parts(cell: &gtk::Widget) -> (Option<gtk::Image>, Option<gtk::Label>) {
+    (
+        cell.first_child().and_downcast(),
+        cell.last_child().and_downcast(),
+    )
 }
 
-fn row_path(index: usize) -> gtk::TreePath {
-    gtk::TreePath::from_indicesv(&[index as i32])
-}
-
-fn row_index(path: &gtk::TreePath) -> usize {
-    path.indices()[0] as usize
+fn scrolled(child: &impl IsA<gtk::Widget>, horizontal: gtk::PolicyType) -> gtk::ScrolledWindow {
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(horizontal, gtk::PolicyType::Automatic);
+    scroll.set_child(Some(child));
+    scroll
 }
 
 fn base_name(path: &Path) -> String {
@@ -372,11 +384,41 @@ fn base_name(path: &Path) -> String {
     )
 }
 
-fn image_at(path: &Path, size: i32) -> Option<Pixbuf> {
-    if !fs::is_image(path) || !path.is_file() {
-        return None;
+/// Una imagen ya reducida. Se puede leer en otro hilo; la textura se crea en el principal.
+struct Pixels {
+    bytes: glib::Bytes,
+    size: (i32, i32),
+    stride: i32,
+    alpha: bool,
+}
+
+impl Pixels {
+    fn read(path: &Path, size: i32) -> Option<Self> {
+        if !fs::is_image(path) || !path.is_file() {
+            return None;
+        }
+        let image = Pixbuf::from_file_at_scale(path, size, size, true).ok()?;
+        Some(Self {
+            bytes: image.read_pixel_bytes(),
+            size: (image.width(), image.height()),
+            stride: image.rowstride(),
+            alpha: image.has_alpha(),
+        })
     }
-    Pixbuf::from_file_at_scale(path, size, size, true).ok()
+
+    fn texture(self) -> gdk::Texture {
+        let format = if self.alpha {
+            gdk::MemoryFormat::R8g8b8a8
+        } else {
+            gdk::MemoryFormat::R8g8b8
+        };
+        let (width, height) = self.size;
+        gdk::MemoryTexture::new(width, height, format, &self.bytes, self.stride as usize).upcast()
+    }
+}
+
+fn image_at(path: &Path, size: i32) -> Option<gdk::Texture> {
+    Pixels::read(path, size).map(Pixels::texture)
 }
 
 /// El icono propio de una carpeta, o el normal si no tiene o ya no se puede mostrar.
@@ -385,7 +427,7 @@ fn folder_icon_or_default(custom: Option<&str>) -> &str {
         if icon.starts_with('/') {
             fs::is_image(Path::new(icon)) && Path::new(icon).is_file()
         } else {
-            gtk::IconTheme::default().is_some_and(|theme| theme.has_icon(icon))
+            icon_theme().has_icon(icon)
         }
     };
     custom.filter(usable).unwrap_or("folder")
@@ -399,34 +441,240 @@ fn icon_of(entry: &DirEntry) -> &str {
     }
 }
 
-/// Para la lista: las imágenes van ya reducidas, porque GTK las releería al pintar.
-fn list_icon(icon: &str) -> gio::Icon {
+/// Muestra un icono del tema o, si es una ruta, la imagen.
+fn set_icon(image: &gtk::Image, icon: &str, size: i32) {
+    image.set_pixel_size(size);
     if icon.starts_with('/') {
-        if let Some(image) = image_at(Path::new(icon), LIST_ICON) {
-            return image.upcast();
+        match image_at(Path::new(icon), size) {
+            Some(texture) => image.set_paintable(Some(&texture)),
+            None => image.set_icon_name(Some("folder")),
         }
-        return gio::ThemedIcon::new("folder").upcast();
+    } else if icon_theme().has_icon(icon) {
+        image.set_icon_name(Some(icon));
+    } else {
+        image.set_icon_name(Some("text-x-generic"));
     }
-    gio::ThemedIcon::new(icon).upcast()
 }
 
-/// Muestra el diálogo, espera la respuesta y lo cierra.
-pub fn run_dialog(dialog: &impl IsA<gtk::Dialog>) -> gtk::ResponseType {
-    run_form(dialog, || ()).0
+fn has_focus_inside(widget: &impl IsA<gtk::Widget>) -> bool {
+    widget.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN)
 }
 
-/// Como `run_dialog`, pero lee sus campos antes de cerrarlo: después están vacíos.
-fn run_form<T>(dialog: &impl IsA<gtk::Dialog>, read: impl FnOnce() -> T) -> (gtk::ResponseType, T) {
-    let response = dialog.run();
-    let values = read();
-    // SAFETY: el diálogo es nuestro y nadie lo usa después de cerrarlo.
-    unsafe { dialog.upcast_ref::<gtk::Dialog>().destroy() };
-    (response, values)
+/// Con un menú o un globo abierto, las teclas son suyas.
+pub fn popover_has_focus(window: &gtk::Window) -> bool {
+    gtk::prelude::GtkWindowExt::focus(window)
+        .and_then(|focus| focus.native())
+        .is_some_and(|native| native != *window.upcast_ref::<gtk::Native>())
 }
 
-pub fn style_dialog(dialog: &impl IsA<gtk::Widget>) {
-    dialog.style_context().add_class("aidycexplorer");
-    dialog.style_context().add_class("explorer-dialog");
+/// Con qué se cerró un diálogo; cerrarlo sin elegir cuenta como `Cancel`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Answer {
+    Cancel,
+    Accept,
+    Other,
+    Reset,
+}
+
+pub struct Dialog {
+    window: gtk::Window,
+    area: gtk::Box,
+    buttons: gtk::Box,
+    answer: Rc<Cell<Answer>>,
+}
+
+impl Dialog {
+    fn new(parent: &gtk::Window, title: &str) -> Self {
+        let window = gtk::Window::new();
+        window.set_title(Some(title));
+        window.set_transient_for(Some(parent));
+        window.set_modal(true);
+        window.set_destroy_with_parent(true);
+        window.add_css_class("aidycexplorer");
+        window.add_css_class("explorer-dialog");
+        let area = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        area.set_vexpand(true);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::End);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        root.add_css_class("dialog-body");
+        root.append(&area);
+        root.append(&buttons);
+        window.set_child(Some(&root));
+        let keys = gtk::EventControllerKey::new();
+        // Antes que el buscador, que se quedaría con el Esc.
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(clone!(
+            #[weak]
+            window,
+            #[upgrade_or]
+            Propagation::Proceed,
+            move |_, key, _, _| {
+                if key != Key::Escape {
+                    return Propagation::Proceed;
+                }
+                window.close();
+                Propagation::Stop
+            }
+        ));
+        window.add_controller(keys);
+        Self {
+            window,
+            area,
+            buttons,
+            answer: Rc::new(Cell::new(Answer::Cancel)),
+        }
+    }
+
+    /// Un aviso o una pregunta; `detail` va debajo, si lo hay.
+    pub fn message(parent: &gtk::Window, text: &str, detail: &str) -> Self {
+        let dialog = Self::new(parent, "AidyCExplorer");
+        for (text, class) in [(text, "dialog-text"), (detail, "dialog-detail")] {
+            if !text.is_empty() {
+                let label = left_label(text, class);
+                label.set_wrap(true);
+                label.set_wrap_mode(pango::WrapMode::WordChar);
+                label.set_width_chars(36);
+                label.set_max_width_chars(64);
+                dialog.area.append(&label);
+            }
+        }
+        dialog
+    }
+
+    pub fn button(&self, label: &str, class: &str, answer: Answer) -> gtk::Button {
+        let button = gtk::Button::with_label(label);
+        if !class.is_empty() {
+            button.add_css_class(class);
+        }
+        let (window, given) = (self.window.downgrade(), self.answer.clone());
+        button.connect_clicked(move |_| {
+            given.set(answer);
+            if let Some(window) = window.upgrade() {
+                window.close();
+            }
+        });
+        self.buttons.append(&button);
+        button
+    }
+
+    /// El botón que pulsa Intro.
+    fn set_default(&self, button: &gtk::Button) {
+        self.window.set_default_widget(Some(button));
+        button.grab_focus();
+    }
+
+    /// Lo muestra y espera la respuesta. Después sus campos se pueden seguir leyendo.
+    pub async fn run(&self) -> Answer {
+        let given = self.answer.clone();
+        gio::GioFuture::new(&self.window, move |window, _, reply| {
+            let reply = Cell::new(Some(reply));
+            window.connect_close_request(move |_| {
+                if let Some(reply) = reply.take() {
+                    reply.resolve(given.get());
+                }
+                Propagation::Proceed
+            });
+            window.present();
+        })
+        .await
+    }
+}
+
+/// Menú contextual. Cada entrada llama a su propia acción de `actions`.
+struct ContextMenu {
+    model: gio::Menu,
+    group: gio::Menu,
+    actions: gio::SimpleActionGroup,
+    /// Entrada en rojo, que el modelo no sabe pintar.
+    danger: Option<gtk::Button>,
+}
+
+impl ContextMenu {
+    fn new() -> Self {
+        let menu = Self {
+            model: gio::Menu::new(),
+            group: gio::Menu::new(),
+            actions: gio::SimpleActionGroup::new(),
+            danger: None,
+        };
+        menu.model.append_section(None, &menu.group);
+        menu
+    }
+
+    /// Lo siguiente va detrás de una línea.
+    fn separate(&mut self) {
+        self.group = gio::Menu::new();
+        self.model.append_section(None, &self.group);
+    }
+
+    /// Añade a `menu` (un grupo o un submenú) una entrada con su tecla, si tiene.
+    fn add(&self, menu: &gio::Menu, label: &str, accel: &str, action: impl Fn() + 'static) {
+        let name = format!("item{}", self.actions.list_actions().len());
+        let entry = gio::SimpleAction::new(&name, None);
+        entry.connect_activate(move |_, _| action());
+        self.actions.add_action(&entry);
+        // En un menú, un guion bajo suelto marcaría la letra siguiente.
+        let item = gio::MenuItem::new(
+            Some(&label.replace('_', "__")),
+            Some(&format!("menu.{name}")),
+        );
+        if !accel.is_empty() {
+            item.set_attribute_value("accel", Some(&accel.to_variant()));
+        }
+        menu.append_item(&item);
+    }
+
+    fn add_danger(&mut self, label: &str, accel: &str, action: impl Fn() + 'static) {
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+        let text = left_label(label, "danger-label");
+        text.set_hexpand(true);
+        content.append(&text);
+        if let Some((key, modifiers)) = gtk::accelerator_parse(accel) {
+            let keys = gtk::accelerator_get_label(key, modifiers);
+            content.append(&left_label(&keys, "accelerator"));
+        }
+        let button = gtk::Button::new();
+        button.set_child(Some(&content));
+        button.add_css_class("danger");
+        button.connect_clicked(move |button| {
+            if let Some(popover) = button.ancestor(gtk::Popover::static_type()) {
+                popover.downcast::<gtk::Popover>().unwrap().popdown();
+            }
+            action();
+        });
+        let item = gio::MenuItem::new(None, None);
+        item.set_attribute_value("custom", Some(&"danger".to_variant()));
+        self.group.append_item(&item);
+        self.danger = Some(button);
+    }
+
+    /// Lo abre en el punto (`x`, `y`) de `widget`; cuelga de `root`, que no cambia.
+    fn popup(self, root: &gtk::Widget, widget: &impl IsA<gtk::Widget>, x: f64, y: f64) {
+        let popover = gtk::PopoverMenu::from_model_full(&self.model, gtk::PopoverMenuFlags::NESTED);
+        if let Some(danger) = &self.danger {
+            popover.add_child(danger, "danger");
+        }
+        popover.add_css_class("explorer-menu");
+        popover.insert_action_group("menu", Some(&self.actions));
+        popover.set_has_arrow(false);
+        popover.set_halign(gtk::Align::Start);
+        popover.set_parent(root);
+        let point = graphene::Point::new(x as f32, y as f32);
+        let point = widget.compute_point(root, &point).unwrap_or(point);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(
+            point.x() as i32,
+            point.y() as i32,
+            1,
+            1,
+        )));
+        // La acción elegida llega después de cerrarse.
+        popover.connect_closed(|popover| {
+            let popover = popover.clone();
+            glib::idle_add_local_once(move || popover.unparent());
+        });
+        popover.popup();
+    }
 }
 
 fn app_label(app: &gio::AppInfo) -> String {
@@ -500,61 +748,61 @@ fn run_as_needed(
 
 impl Explorer {
     fn new() -> Rc<Self> {
-        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        let window = gtk::Window::new();
         window.set_default_size(1180, 700);
-        window.style_context().add_class("aidycexplorer");
+        window.add_css_class("aidycexplorer");
 
-        let text = glib::Type::STRING;
-        let store = gtk::ListStore::new(&[
-            gio::Icon::static_type(),
-            text,
-            text,
-            text,
-            text,
-            Pixbuf::static_type(),
-        ]);
-        let list_view = gtk::TreeView::with_model(&store);
-        list_view.set_enable_search(false);
-        list_view.selection().set_mode(gtk::SelectionMode::Multiple);
-        let columns = Self::build_columns(&list_view);
+        let names = gtk::StringList::new(&[]);
+        let selection = gtk::MultiSelection::new(Some(names.clone()));
+        let list_view = gtk::ColumnView::new(None::<gtk::MultiSelection>);
+        let icon_view =
+            gtk::GridView::new(None::<gtk::MultiSelection>, None::<gtk::ListItemFactory>);
+        icon_view.set_max_columns(40);
+        icon_view.set_enable_rubberband(true);
 
-        let icon_view = gtk::IconView::with_model(&store);
-        icon_view.set_pixbuf_column(COL_PIXBUF as i32);
-        icon_view.set_text_column(COL_NAME as i32);
-        icon_view.set_item_width(104);
-        icon_view.set_item_padding(8);
-        icon_view.set_row_spacing(6);
-        IconViewExt::set_margin(&icon_view, 14);
-        fill_width(&icon_view);
-        icon_view.set_selection_mode(gtk::SelectionMode::Multiple);
+        let columns = [
+            ("Nombre", Sort::Name, -1),
+            ("Tamaño", Sort::Size, 110),
+            ("Tipo", Sort::Kind, 150),
+            ("Modificado", Sort::Mtime, 150),
+        ]
+        .map(|(title, sort, width)| {
+            let column = gtk::ColumnViewColumn::new(Some(title), None::<gtk::ListItemFactory>);
+            column.set_resizable(true);
+            column.set_expand(sort == Sort::Name);
+            column.set_fixed_width(width);
+            // Ordena `sort_entries`; esto solo hace que la cabecera se pueda pulsar.
+            column.set_sorter(Some(&gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)));
+            list_view.append_column(&column);
+            (sort, column)
+        })
+        .into();
 
         let preview_rows = ["Tamaño", "Contenido", "Modificado", "Ubicación"].map(|key| {
             let name = left_label(key, "meta-key");
             name.set_yalign(0.0);
             let value = left_label("", "meta-value");
             value.set_hexpand(true);
-            value.set_line_wrap(true);
-            value.set_line_wrap_mode(pango::WrapMode::WordChar);
+            value.set_wrap(true);
+            value.set_wrap_mode(pango::WrapMode::WordChar);
             value.set_max_width_chars(22);
             value.set_selectable(true);
-            value.set_can_focus(false);
-            // Cada fila se muestra u oculta según lo seleccionado; show_all() no la toca.
-            name.set_no_show_all(true);
-            value.set_no_show_all(true);
+            value.set_focusable(false);
             (name, value)
         });
 
-        let places = gtk::ListBox::new();
         let explorer = Rc::new(Self {
             window,
-            store,
+            names,
+            selection,
             list_view,
             icon_view,
             columns,
+            size_labels: RefCell::default(),
+            thumbnails: RefCell::default(),
             view_stack: gtk::Stack::new(),
-            places_click: gtk::GestureMultiPress::new(&places),
-            places,
-            logo: gtk::Image::from_pixbuf(logo_pixbuf(30).as_ref()),
+            places: gtk::ListBox::new(),
+            logo: logo(30),
             back_button: icon_button("go-previous-symbolic", "Atrás (Alt+←)"),
             forward_button: icon_button("go-next-symbolic", "Adelante (Alt+→)"),
             up_button: icon_button("go-up-symbolic", "Carpeta superior (Alt+↑)"),
@@ -612,13 +860,12 @@ impl Explorer {
             prefix: RefCell::default(),
             prefix_time: Cell::new(Instant::now()),
             prefix_button: gtk::Button::with_label(""),
-            press_path: RefCell::default(),
-            drop_dest: RefCell::default(),
+            drag_source: gtk::DragSource::new(),
+            drop_row: RefCell::default(),
             syncing: Cell::new(false),
             details_wanted: Cell::new(true),
             details_forced: Cell::new(false),
             layout_width: Cell::new(0),
-            icons: RefCell::default(),
         });
         EXPLORER.set(Rc::downgrade(&explorer));
         explorer.build();
@@ -650,8 +897,19 @@ impl Explorer {
             self.icons_mode_button.set_active(icons);
             self.details_button.set_active(self.details_wanted.get());
             self.hidden_button.set_active(read("hidden", false));
+            let column = self
+                .columns
+                .iter()
+                .find(|(sort, _)| *sort == self.sort.get());
+            let order = if self.sort_desc.get() {
+                gtk::SortType::Descending
+            } else {
+                gtk::SortType::Ascending
+            };
+            self.list_view
+                .sort_by_column(column.map(|(_, column)| column), order);
         });
-        self.focus_view();
+        self.attach_model();
         keys.string(settings::VIEW, "folder").ok().map(Into::into)
     }
 
@@ -682,71 +940,144 @@ impl Explorer {
 
     // --- Construcción de la interfaz ----------------------------------------
 
-    fn build_columns(list_view: &gtk::TreeView) -> Vec<(Sort, gtk::TreeViewColumn)> {
-        [
-            ("Nombre", COL_NAME, Sort::Name, 200),
-            ("Tamaño", COL_SIZE, Sort::Size, 84),
-            ("Tipo", COL_KIND, Sort::Kind, 120),
-            ("Modificado", COL_MTIME, Sort::Mtime, 110),
-        ]
-        .map(|(title, column_id, sort, width)| {
-            let column = gtk::TreeViewColumn::new();
-            column.set_title(title);
-            let renderer = gtk::CellRendererText::new();
-            renderer.set_padding(8, 7);
-            if sort == Sort::Name {
-                renderer.set_ellipsize(pango::EllipsizeMode::End);
-                let icon = gtk::CellRendererPixbuf::new();
-                icon.set_padding(10, 4);
-                icon.set_stock_size(gtk::IconSize::LargeToolbar);
-                gtk::prelude::TreeViewColumnExt::pack_start(&column, &icon, false);
-                gtk::prelude::TreeViewColumnExt::add_attribute(
-                    &column,
-                    &icon,
-                    "gicon",
-                    COL_ICON as i32,
-                );
-            } else {
-                renderer.set_foreground(Some(MUTED));
+    /// Crea las casillas con `make` y las llena con `fill`, que recibe también la fila.
+    fn factory<W: IsA<gtk::Widget>>(
+        self: &Rc<Self>,
+        make: fn() -> W,
+        fill: fn(&Rc<Self>, &DirEntry, u32, &gtk::Widget),
+    ) -> gtk::SignalListItemFactory {
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(move |_, item| {
+            if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
+                item.set_child(Some(&make()));
             }
-            if sort == Sort::Size {
-                renderer.set_xalign(1.0);
+        });
+        factory.connect_bind(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_, item| {
+                let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                    return;
+                };
+                let row = item.position();
+                let entry = this.entries.borrow().get(row as usize).cloned();
+                if let (Some(entry), Some(cell)) = (entry, item.child()) {
+                    // De aquí saca `row_at` la fila que hay bajo el puntero.
+                    cell.set_widget_name(&row.to_string());
+                    fill(&this, &entry, row, &cell);
+                }
             }
-            gtk::prelude::TreeViewColumnExt::pack_start(&column, &renderer, true);
-            gtk::prelude::TreeViewColumnExt::add_attribute(
-                &column,
-                &renderer,
-                "text",
-                column_id as i32,
-            );
-            column.set_resizable(true);
-            column.set_expand(sort == Sort::Name);
-            column.set_min_width(width);
-            column.set_clickable(true);
-            list_view.append_column(&column);
-            (sort, column)
-        })
-        .into()
+        ));
+        factory
+    }
+
+    fn build_views(self: &Rc<Self>) {
+        fn write(cell: &gtk::Widget, text: &str) {
+            if let Some(label) = cell.downcast_ref::<gtk::Label>() {
+                label.set_text(text);
+            }
+        }
+        for (sort, column) in &self.columns {
+            let factory = match sort {
+                Sort::Name => self.factory(
+                    || {
+                        let cell = named_cell(gtk::Orientation::Horizontal, 12);
+                        if let (_, Some(label)) = cell_parts(cell.upcast_ref()) {
+                            label.set_ellipsize(pango::EllipsizeMode::End);
+                            label.set_width_chars(16);
+                            label.set_xalign(0.0);
+                            label.set_hexpand(true);
+                        }
+                        cell
+                    },
+                    |_, entry, _, cell| {
+                        if let (Some(image), Some(label)) = cell_parts(cell) {
+                            set_icon(&image, icon_of(entry), LIST_ICON);
+                            label.set_text(&entry.name);
+                        }
+                    },
+                ),
+                Sort::Size => self.factory(
+                    || text_cell(1.0),
+                    |this, entry, row, cell| {
+                        write(cell, &this.size_text(entry));
+                        if let Some(label) = cell.downcast_ref::<gtk::Label>() {
+                            this.size_labels.borrow_mut().insert(row, label.clone());
+                        }
+                    },
+                ),
+                Sort::Kind => self.factory(
+                    || text_cell(0.0),
+                    |_, entry, _, cell| write(cell, &fs::kind_label(&entry.path, entry.is_dir)),
+                ),
+                Sort::Mtime => self.factory(
+                    || text_cell(0.0),
+                    |_, entry, _, cell| write(cell, &fs::friendly_mtime(entry.mtime)),
+                ),
+            };
+            column.set_factory(Some(&factory));
+        }
+        let factory = self.factory(icon_cell, |this, entry, _, cell| {
+            if let (Some(image), Some(label)) = cell_parts(cell) {
+                set_icon(&image, icon_of(entry), ICON_VIEW_SIZE);
+                label.set_text(&entry.name);
+                if !entry.is_dir && fs::is_image(&entry.path) {
+                    this.show_thumbnail(cell, &image, &entry.path);
+                }
+            }
+        });
+        self.icon_view.set_factory(Some(&factory));
+    }
+
+    /// Cambia el icono por la miniatura; se lee en otro hilo para no trabar la ventana.
+    fn show_thumbnail(self: &Rc<Self>, cell: &gtk::Widget, image: &gtk::Image, path: &Path) {
+        if let Some(texture) = self.thumbnails.borrow().get(path) {
+            image.set_pixel_size(THUMB_SIZE);
+            image.set_paintable(Some(texture));
+            return;
+        }
+        let path = path.to_owned();
+        glib::spawn_future_local(clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[weak]
+            cell,
+            #[weak]
+            image,
+            async move {
+                let file = path.clone();
+                let read = gio::spawn_blocking(move || Pixels::read(&file, THUMB_SIZE)).await;
+                let Ok(Some(pixels)) = read else { return };
+                let texture = pixels.texture();
+                // Mientras tanto, la casilla pudo pasar a mostrar otro archivo.
+                let row: Option<usize> = cell.widget_name().parse().ok();
+                let entries = this.entries.borrow();
+                if row
+                    .and_then(|row| entries.get(row))
+                    .is_some_and(|entry| entry.path == path)
+                {
+                    image.set_pixel_size(THUMB_SIZE);
+                    image.set_paintable(Some(&texture));
+                }
+                this.thumbnails.borrow_mut().insert(path, texture);
+            }
+        ));
     }
 
     fn build(self: &Rc<Self>) {
-        for (page, name) in [
-            (
-                scrolled(&self.list_view, gtk::PolicyType::Automatic).upcast::<gtk::Widget>(),
-                "list",
-            ),
-            (
-                scrolled(&self.icon_view, gtk::PolicyType::Automatic).upcast(),
-                "icons",
-            ),
-            (self.build_empty_state().upcast(), "empty"),
-        ] {
-            self.view_stack.add_named(&page, name);
-            // Un Stack ignora páginas ocultas; se muestran ya para poder cambiar antes de show_all().
-            page.show_all();
-        }
+        self.build_views();
+        self.view_stack.add_named(
+            &scrolled(&self.list_view, gtk::PolicyType::Automatic),
+            Some("list"),
+        );
+        self.view_stack.add_named(
+            &scrolled(&self.icon_view, gtk::PolicyType::Never),
+            Some("icons"),
+        );
+        self.view_stack
+            .add_named(&self.build_empty_state(), Some("empty"));
 
-        self.places.set_header_func(Some(Box::new(|row, before| {
+        self.places.set_header_func(|row, before| {
             // El nombre del widget guarda la sección de cada fila.
             let section = row.widget_name();
             if before.is_some_and(|before| before.widget_name() == section) {
@@ -754,47 +1085,64 @@ impl Explorer {
             } else if row.header().is_none() {
                 let header = left_label(&section.to_uppercase(), "places-header");
                 header.set_ellipsize(pango::EllipsizeMode::End);
-                header.show();
                 row.set_header(Some(&header));
             }
-        })));
+        });
         let sidebar = scrolled(&self.places, gtk::PolicyType::Never);
         sidebar.set_size_request(190, -1);
-        sidebar.style_context().add_class("explorer-sidebar");
+        sidebar.add_css_class("explorer-sidebar");
 
         self.build_preview();
         let center = gtk::Paned::new(gtk::Orientation::Horizontal);
-        center.pack1(&self.view_stack, true, true);
-        center.pack2(&self.preview_box, false, false);
+        center.set_start_child(Some(&self.view_stack));
+        center.set_end_child(Some(&self.preview_box));
+        center.set_resize_end_child(false);
+        center.set_shrink_end_child(false);
         center.set_position(690);
         let pane = gtk::Paned::new(gtk::Orientation::Horizontal);
-        pane.pack1(&sidebar, false, false);
-        pane.pack2(&center, true, false);
+        pane.set_start_child(Some(&sidebar));
+        pane.set_end_child(Some(&center));
+        pane.set_resize_start_child(false);
+        pane.set_shrink_start_child(false);
+        pane.set_shrink_end_child(false);
+        pane.set_vexpand(true);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        root.pack_start(&self.build_toolbar(), false, false, 0);
-        root.pack_start(&pane, true, true, 0);
-        root.pack_start(&self.build_statusbar(), false, false, 0);
-        self.window.add(&root);
+        root.append(&self.build_toolbar());
+        root.append(&pane);
+        root.append(&self.build_statusbar());
+        self.window.set_child(Some(&root));
 
-        self.window.connect_key_press_event(clone!(
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        keys.connect_key_pressed(clone!(
             #[weak(rename_to = this)]
             self,
             #[upgrade_or]
             Propagation::Proceed,
-            move |_, event| this.on_key(event)
+            move |_, key, _, state| this.on_key(key, state)
         ));
-        self.window.connect_size_allocate(clone!(
+        self.window.add_controller(keys);
+        self.window.connect_realize(clone!(
             #[weak(rename_to = this)]
             self,
-            move |_, area| {
-                if this.layout_width.replace(area.width()) != area.width() {
-                    glib::idle_add_local_once(clone!(
-                        #[weak]
-                        this,
-                        move || this.apply_compact_layout()
-                    ));
-                }
+            move |window| {
+                let Some(surface) = window.surface() else {
+                    return;
+                };
+                surface.connect_layout(clone!(
+                    #[weak]
+                    this,
+                    move |_, width, _| {
+                        if this.layout_width.replace(width) != width {
+                            glib::idle_add_local_once(clone!(
+                                #[weak]
+                                this,
+                                move || this.apply_compact_layout()
+                            ));
+                        }
+                    }
+                ));
             }
         ));
     }
@@ -822,26 +1170,26 @@ impl Explorer {
 
     fn build_toolbar(self: &Rc<Self>) -> gtk::Box {
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        bar.style_context().add_class("explorer-toolbar");
+        bar.add_css_class("explorer-toolbar");
         self.logo.set_margin_end(2);
-        bar.pack_start(&self.logo, false, false, 0);
+        bar.append(&self.logo);
 
         self.on_click(&self.back_button, Self::back);
         self.on_click(&self.forward_button, Self::forward);
         self.on_click(&self.up_button, Self::up);
         let navigation = [&self.back_button, &self.forward_button, &self.up_button]
             .map(|button| button.upcast_ref());
-        bar.pack_start(&linked(&navigation), false, false, 0);
+        bar.append(&linked(&navigation));
         let home = icon_button("go-home-symbolic", "Carpeta personal");
         self.on_click(&home, Self::home);
         let refresh = icon_button("view-refresh-symbolic", "Actualizar (F5)");
         self.on_click(&refresh, Self::refresh);
-        self.home_group.pack_start(&home, false, false, 0);
-        self.home_group.pack_start(&refresh, false, false, 0);
-        bar.pack_start(&self.home_group, false, false, 0);
+        self.home_group.append(&home);
+        self.home_group.append(&refresh);
+        bar.append(&self.home_group);
 
         self.build_pathbar();
-        bar.pack_start(&self.pathbar, true, true, 0);
+        bar.append(&self.pathbar);
 
         self.search
             .set_placeholder_text(Some("Buscar en esta carpeta"));
@@ -853,7 +1201,7 @@ impl Explorer {
             self,
             move |_| this.reload()
         ));
-        bar.pack_start(&self.search, false, false, 0);
+        bar.append(&self.search);
 
         self.on_toggle(&self.list_mode_button, |this, _| {
             this.set_view_mode(ViewMode::List)
@@ -865,24 +1213,19 @@ impl Explorer {
             self.list_mode_button.upcast_ref(),
             self.icons_mode_button.upcast_ref(),
         ];
-        bar.pack_start(&linked(&modes), false, false, 0);
+        bar.append(&linked(&modes));
 
         self.on_toggle(&self.hidden_button, |this, _| this.reload());
-        bar.pack_start(&self.hidden_button, false, false, 0);
+        bar.append(&self.hidden_button);
 
         let new_folder = gtk::Button::new();
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        content.pack_start(
-            &icon("folder-new-symbolic", gtk::IconSize::Button),
-            false,
-            false,
-            0,
-        );
-        content.pack_start(&self.new_folder_label, false, false, 0);
-        new_folder.add(&content);
+        content.append(&gtk::Image::from_icon_name("folder-new-symbolic"));
+        content.append(&self.new_folder_label);
+        new_folder.set_child(Some(&content));
         new_folder.set_tooltip_text(Some("Crear una carpeta aquí (Ctrl+Mayús+N)"));
         self.on_click(&new_folder, Self::new_folder);
-        bar.pack_start(&new_folder, false, false, 0);
+        bar.append(&new_folder);
 
         self.details_button.set_active(true);
         self.on_toggle(&self.details_button, |this, wanted| {
@@ -892,44 +1235,38 @@ impl Explorer {
             this.preview_box.set_visible(wanted);
             this.save_settings();
         });
-        bar.pack_start(&self.details_button, false, false, 0);
+        bar.append(&self.details_button);
         bar
     }
 
     /// Migas para volver a cualquier carpeta; Ctrl+L o el lápiz las cambia por un campo.
     fn build_pathbar(self: &Rc<Self>) {
         let holder = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        holder.style_context().add_class("explorer-pathbar");
+        holder.add_css_class("explorer-pathbar");
         // Las migas pueden encogerse: se recortan por la izquierda y la actual sigue visible.
-        let scroll = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        let scroll = gtk::ScrolledWindow::new();
         scroll.set_policy(gtk::PolicyType::External, gtk::PolicyType::Never);
         scroll.set_propagate_natural_width(true);
         scroll.set_min_content_width(60);
-        scroll.add(&self.crumbs);
+        scroll.set_child(Some(&self.crumbs));
         scroll.hadjustment().connect_changed(|adjustment| {
             adjustment.set_value(adjustment.upper() - adjustment.page_size());
         });
-        holder.pack_start(&scroll, false, true, 0);
-        let filler = gtk::EventBox::new();
-        filler.set_visible_window(false);
-        filler.connect_button_press_event(clone!(
+        holder.append(&scroll);
+        let filler = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        filler.set_hexpand(true);
+        let click = gtk::GestureClick::new();
+        click.connect_released(clone!(
             #[weak(rename_to = this)]
             self,
-            #[upgrade_or]
-            Propagation::Proceed,
-            move |_, _| {
-                this.edit_path();
-                Propagation::Stop
-            }
+            move |_, _, _, _| this.edit_path()
         ));
-        holder.pack_start(&filler, true, true, 0);
-        let edit = gtk::Button::new();
-        edit.set_image(Some(&icon("document-edit-symbolic", gtk::IconSize::Menu)));
-        edit.set_tooltip_text(Some("Escribir una ruta (Ctrl+L)"));
-        edit.set_relief(gtk::ReliefStyle::None);
-        edit.style_context().add_class("crumb-edit");
+        filler.add_controller(click);
+        holder.append(&filler);
+        let edit = icon_button("document-edit-symbolic", "Escribir una ruta (Ctrl+L)");
+        edit.add_css_class("crumb-edit");
         self.on_click(&edit, Self::edit_path);
-        holder.pack_end(&edit, false, false, 0);
+        holder.append(&edit);
 
         self.path_entry.set_hexpand(true);
         self.path_entry.set_width_chars(6);
@@ -940,162 +1277,110 @@ impl Explorer {
             self,
             move |_| this.go_to_typed_path()
         ));
-        self.path_entry.connect_focus_out_event(clone!(
+        let focus = gtk::EventControllerFocus::new();
+        focus.connect_leave(clone!(
             #[weak(rename_to = this)]
             self,
-            #[upgrade_or]
-            Propagation::Proceed,
-            move |_, _| {
-                this.show_crumbs();
-                Propagation::Proceed
-            }
+            move |_| this.show_crumbs()
         ));
+        self.path_entry.add_controller(focus);
 
         self.pathbar.set_hexpand(true);
-        self.pathbar.add_named(&holder, "crumbs");
-        self.pathbar.add_named(&self.path_entry, "entry");
+        self.pathbar.add_named(&holder, Some("crumbs"));
+        self.pathbar.add_named(&self.path_entry, Some("entry"));
     }
 
-    fn build_empty_state(self: &Rc<Self>) -> gtk::EventBox {
+    fn build_empty_state(&self) -> gtk::Box {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        content.add_css_class("explorer-empty");
         content.set_valign(gtk::Align::Center);
         content.set_halign(gtk::Align::Center);
-        self.empty_title.style_context().add_class("empty-title");
-        self.empty_hint.style_context().add_class("empty-hint");
+        self.empty_icon.set_pixel_size(72);
+        self.empty_title.add_css_class("empty-title");
+        self.empty_title.set_ellipsize(pango::EllipsizeMode::End);
+        self.empty_hint.add_css_class("empty-hint");
         self.empty_hint.set_justify(gtk::Justification::Center);
-        self.empty_hint.set_line_wrap(true);
-        content.pack_start(&self.empty_icon, false, false, 0);
-        content.pack_start(&self.empty_title, false, false, 0);
-        content.pack_start(&self.empty_hint, false, false, 0);
-        // Se puede soltar archivos y abrir el menú aunque no haya nada.
-        let events = gtk::EventBox::new();
-        events.style_context().add_class("explorer-empty");
-        events.add(&content);
-        events.connect_button_press_event(clone!(
-            #[weak(rename_to = this)]
-            self,
-            #[upgrade_or]
-            Propagation::Proceed,
-            move |_, event| {
-                if event.button() != 3 {
-                    return Propagation::Proceed;
-                }
-                this.popup(event);
-                Propagation::Stop
-            }
-        ));
-        accept_files(&events, gtk::DestDefaults::ALL);
-        events.connect_drag_motion(clone!(
-            #[weak(rename_to = this)]
-            self,
-            #[upgrade_or]
-            false,
-            move |_, context, _, _, time| {
-                let action = if this.in_trash() {
-                    NO_ACTION
-                } else {
-                    this.drop_action(context, false)
-                };
-                context.drag_status(action, time);
-                true
-            }
-        ));
-        events.connect_drag_data_received(clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |widget, context, _, _, data, _, _| {
-                widget.stop_signal_emission_by_name("drag-data-received");
-                if !this.in_trash() {
-                    let moved = context.selected_action() == DragAction::MOVE;
-                    this.transfer_later(fs::paths_from_uris(&data.uris()), this.location(), moved);
-                }
-            }
-        ));
-        events
+        self.empty_hint.set_wrap(true);
+        content.append(&self.empty_icon);
+        content.append(&self.empty_title);
+        content.append(&self.empty_hint);
+        content
     }
 
     fn build_preview(self: &Rc<Self>) {
         self.preview_image.set_halign(gtk::Align::Center);
         self.preview_image.set_valign(gtk::Align::Center);
+        self.preview_image.set_vexpand(true);
         let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        frame.style_context().add_class("explorer-preview-frame");
+        frame.add_css_class("explorer-preview-frame");
         frame.set_size_request(-1, 200);
-        frame.pack_start(&self.preview_image, true, true, 0);
+        // Lo ocupa la imagen, no el espacio que sobre en el panel.
+        frame.set_vexpand(false);
+        frame.append(&self.preview_image);
 
-        self.preview_title.set_line_wrap(true);
-        self.preview_title
-            .set_line_wrap_mode(pango::WrapMode::WordChar);
+        self.preview_kind.set_margin_top(6);
+        self.preview_kind.set_margin_bottom(6);
+        self.preview_title.set_wrap(true);
+        self.preview_title.set_wrap_mode(pango::WrapMode::WordChar);
         self.preview_title.set_max_width_chars(26);
         self.preview_title.set_selectable(true);
-        self.preview_title.set_can_focus(false);
-        self.preview_meta.set_line_wrap(true);
+        self.preview_title.set_focusable(false);
+        self.preview_meta.set_wrap(true);
         self.preview_meta.set_max_width_chars(28);
 
         let grid = gtk::Grid::new();
         grid.set_column_spacing(12);
         grid.set_row_spacing(6);
+        grid.set_margin_top(6);
         for (row, (name, value)) in self.preview_rows.iter().enumerate() {
             grid.attach(name, 0, row as i32, 1, 1);
             grid.attach(value, 1, row as i32, 1, 1);
         }
 
-        self.preview_open
-            .style_context()
-            .add_class("suggested-action");
+        self.preview_open.add_css_class("suggested-action");
         self.on_click(&self.preview_open, Self::open_selected);
         self.on_click(&self.preview_open_with, Self::open_with_selected);
         self.preview_actions.set_homogeneous(true);
-        self.preview_actions
-            .pack_start(&self.preview_open, true, true, 0);
-        self.preview_actions
-            .pack_start(&self.preview_open_with, true, true, 0);
+        for button in [&self.preview_open, &self.preview_open_with] {
+            button.set_hexpand(true);
+            self.preview_actions.append(button);
+        }
 
         let sizes = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         sizes.set_halign(gtk::Align::Center);
-        sizes.pack_start(
-            &icon("drive-harddisk-symbolic", gtk::IconSize::Button),
-            false,
-            false,
-            0,
-        );
-        sizes.pack_start(
-            &gtk::Label::new(Some("Ver cuánto pesan las carpetas")),
-            false,
-            false,
-            0,
-        );
-        self.sizes_button.add(&sizes);
+        sizes.append(&gtk::Image::from_icon_name("drive-harddisk-symbolic"));
+        sizes.append(&gtk::Label::new(Some("Ver cuánto pesan las carpetas")));
+        self.sizes_button.set_child(Some(&sizes));
         self.sizes_button.set_tooltip_text(Some(
             "Calcula el tamaño de cada carpeta de aquí, sin bloquear la ventana",
         ));
         self.on_click(&self.sizes_button, Self::measure_all_folders);
 
         let preview = &self.preview_box;
-        preview.style_context().add_class("explorer-preview");
+        preview.add_css_class("explorer-preview");
         preview.set_size_request(270, -1);
-        preview.pack_start(&frame, false, false, 0);
-        preview.pack_start(&self.preview_kind, false, false, 6);
-        preview.pack_start(&self.preview_title, false, false, 0);
-        preview.pack_start(&self.preview_meta, false, false, 0);
-        preview.pack_start(&grid, false, false, 6);
-        preview.pack_end(&self.preview_actions, false, false, 0);
-        preview.pack_end(&self.sizes_button, false, false, 0);
-        // Su visibilidad depende de la selección: show_all() no debe tocarlos.
-        self.preview_open.show();
-        self.preview_open_with.show();
-        sizes.show_all();
-        self.preview_actions.set_no_show_all(true);
-        self.preview_meta.set_no_show_all(true);
-        self.sizes_button.set_no_show_all(true);
+        let details = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        details.append(&frame);
+        details.append(&self.preview_kind);
+        details.append(&self.preview_title);
+        details.append(&self.preview_meta);
+        details.append(&grid);
+        // En una ventana baja se desplaza, en vez de obligarla a crecer.
+        let details = scrolled(&details, gtk::PolicyType::Never);
+        details.set_vexpand(true);
+        preview.append(&details);
+        preview.append(&self.sizes_button);
+        preview.append(&self.preview_actions);
     }
 
     fn build_statusbar(self: &Rc<Self>) -> gtk::Box {
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        bar.style_context().add_class("explorer-statusbar");
+        bar.add_css_class("explorer-statusbar");
         self.status.set_xalign(0.0);
+        self.status.set_hexpand(true);
         self.status.set_ellipsize(pango::EllipsizeMode::End);
         self.free_label.set_ellipsize(pango::EllipsizeMode::End);
-        self.free_label.style_context().add_class("explorer-free");
+        self.free_label.add_css_class("explorer-free");
         self.free_bar.set_size_request(110, -1);
         self.free_bar.set_valign(gtk::Align::Center);
         self.free_bar.remove_offset_value(Some("low"));
@@ -1103,19 +1388,12 @@ impl Explorer {
         // Cada nombre vale *hasta* su valor: rojo («full») solo a partir del 92 %.
         self.free_bar.add_offset_value("ok", 0.92);
         self.free_bar.add_offset_value("full", 1.0);
-        self.free_label.set_no_show_all(true);
-        self.free_bar.set_no_show_all(true);
-        bar.pack_start(&self.status, true, true, 0);
         self.prefix_button
             .set_tooltip_text(Some("Quitar el filtro (Esc)"));
         self.prefix_button.set_focus_on_click(false);
-        self.prefix_button.set_no_show_all(true);
         self.on_click(&self.prefix_button, |this| {
             this.filter_prefix(String::new())
         });
-        bar.pack_start(&self.prefix_button, false, false, 0);
-        bar.pack_end(&self.free_bar, false, false, 0);
-        bar.pack_end(&self.free_label, false, false, 0);
 
         self.extract_label
             .set_ellipsize(pango::EllipsizeMode::Middle);
@@ -1123,105 +1401,96 @@ impl Explorer {
         let cancel = gtk::Button::with_label("Cancelar");
         cancel.set_tooltip_text(Some("Cancelar la extracción"));
         self.on_click(&cancel, Self::cancel_extractions);
-        self.extract_box
-            .pack_start(&self.extract_spinner, false, false, 0);
-        self.extract_box
-            .pack_start(&self.extract_label, false, false, 0);
-        self.extract_box.pack_start(&cancel, false, false, 0);
-        self.extract_box.show_all();
-        self.extract_box.hide();
-        self.extract_box.set_no_show_all(true);
-        bar.pack_end(&self.extract_box, false, false, 0);
+        self.extract_box.append(&self.extract_spinner);
+        self.extract_box.append(&self.extract_label);
+        self.extract_box.append(&cancel);
+        self.extract_box.set_visible(false);
+
+        bar.append(&self.status);
+        bar.append(&self.prefix_button);
+        bar.append(&self.extract_box);
+        bar.append(&self.free_label);
+        bar.append(&self.free_bar);
         bar
     }
 
     fn connect_views(self: &Rc<Self>) {
-        for (sort, column) in &self.columns {
-            let sort = *sort;
-            column.connect_clicked(clone!(
+        if let Some(sorter) = self
+            .list_view
+            .sorter()
+            .and_downcast::<gtk::ColumnViewSorter>()
+        {
+            sorter.connect_changed(clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |_| {
-                    this.sort_desc
-                        .set(this.sort.replace(sort) == sort && !this.sort_desc.get());
-                    this.reload();
+                move |sorter, _| {
+                    let clicked = sorter.primary_sort_column();
+                    let column = this
+                        .columns
+                        .iter()
+                        .find(|(_, column)| Some(column) == clicked.as_ref());
+                    if let (Some((sort, _)), false) = (column, this.syncing.get()) {
+                        this.sort.set(*sort);
+                        this.sort_desc
+                            .set(sorter.primary_sort_order() == gtk::SortType::Descending);
+                        this.reload();
+                    }
                 }
             ));
         }
-        self.list_view.connect_row_activated(clone!(
+        self.list_view.connect_activate(clone!(
             #[weak(rename_to = this)]
             self,
-            move |_, path, _| this.activate(path)
+            move |_, row| this.activate(row)
         ));
-        self.icon_view.connect_item_activated(clone!(
+        self.icon_view.connect_activate(clone!(
             #[weak(rename_to = this)]
             self,
-            move |_, path| this.activate(path)
+            move |_, row| this.activate(row)
         ));
-        self.list_view.selection().connect_changed(clone!(
+        self.selection.connect_selection_changed(clone!(
             #[weak(rename_to = this)]
             self,
-            move |_| this.on_selection_changed()
+            move |_, _, _| this.on_selection_changed()
         ));
-        self.icon_view.connect_selection_changed(clone!(
+
+        // Sobre la pila: vale para la lista, los iconos y la carpeta vacía.
+        let menu_click = gtk::GestureClick::new();
+        menu_click.set_button(gdk::BUTTON_SECONDARY);
+        menu_click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        menu_click.connect_pressed(clone!(
             #[weak(rename_to = this)]
             self,
-            move |_| this.on_selection_changed()
-        ));
-        self.list_view.connect_button_press_event(clone!(
-            #[weak(rename_to = this)]
-            self,
-            #[upgrade_or]
-            Propagation::Proceed,
-            move |_, event| this.on_list_button_press(event)
-        ));
-        self.list_view.connect_button_release_event(clone!(
-            #[weak(rename_to = this)]
-            self,
-            #[upgrade_or]
-            Propagation::Proceed,
-            move |view, event| {
-                let Some(path) = this.press_path.take().filter(|_| event.button() == 1) else {
-                    return Propagation::Proceed;
-                };
-                view.selection().unselect_all();
-                view.selection().select_path(&path);
-                gtk::prelude::TreeViewExt::set_cursor(
-                    view,
-                    &path,
-                    None::<&gtk::TreeViewColumn>,
-                    false,
-                );
-                Propagation::Stop
+            move |gesture, _, x, y| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                this.select_under(x, y);
+                this.popup(x, y);
             }
         ));
-        self.icon_view.connect_button_press_event(clone!(
+        self.view_stack.add_controller(menu_click);
+        let empty_click = gtk::GestureClick::new();
+        empty_click.connect_pressed(clone!(
             #[weak(rename_to = this)]
             self,
-            #[upgrade_or]
-            Propagation::Proceed,
-            move |view, event| {
-                if event.button() != 3 {
-                    return Propagation::Proceed;
+            move |_, _, x, y| {
+                let under = this.view_stack.pick(x, y, gtk::PickFlags::DEFAULT);
+                if under.is_some_and(|under| {
+                    ["listview", "gridview"].contains(&under.css_name().as_str())
+                }) {
+                    this.selection.unselect_all();
                 }
-                let (x, y) = event.position();
-                if let Some(path) = view
-                    .path_at_pos(x as i32, y as i32)
-                    .filter(|path| !view.path_is_selected(path))
-                {
-                    view.unselect_all();
-                    view.select_path(&path);
-                }
-                this.popup(event);
-                Propagation::Stop
             }
         ));
-        self.places_click.set_button(3);
-        self.places_click.connect_pressed(clone!(
+        self.view_stack.add_controller(empty_click);
+
+        let places_click = gtk::GestureClick::new();
+        places_click.set_button(gdk::BUTTON_SECONDARY);
+        places_click.connect_pressed(clone!(
             #[weak(rename_to = this)]
             self,
-            move |_, _, _, y| this.places_popup(y as i32)
+            move |_, _, x, y| this.places_popup(x, y)
         ));
+        self.places.add_controller(places_click);
         self.places.connect_row_activated(clone!(
             #[weak(rename_to = this)]
             self,
@@ -1235,6 +1504,33 @@ impl Explorer {
                 }
             }
         ));
+    }
+
+    /// La fila que hay en ese punto de la vista, y su widget.
+    fn row_at(&self, x: f64, y: f64) -> Option<(u32, gtk::Widget)> {
+        let mut widget = self.view_stack.pick(x, y, gtk::PickFlags::DEFAULT)?;
+        // `row` en la lista y `child` en los iconos.
+        while !["row", "child"].contains(&widget.css_name().as_str()) {
+            widget = widget
+                .parent()
+                .filter(|parent| parent != self.view_stack.upcast_ref::<gtk::Widget>())?;
+        }
+        let mut cell = widget.first_child()?;
+        loop {
+            if let Ok(row) = cell.widget_name().parse() {
+                return Some((row, widget));
+            }
+            cell = cell.first_child()?;
+        }
+    }
+
+    /// Lo que se va a arrastrar o a abrir en el menú tiene que estar seleccionado.
+    fn select_under(&self, x: f64, y: f64) -> Option<u32> {
+        let (row, _) = self.row_at(x, y)?;
+        if !self.selection.is_selected(row) {
+            self.selection.select_item(row, true);
+        }
+        Some(row)
     }
 
     // --- Ventanas angostas: se esconde lo accesorio -------------------------
@@ -1316,17 +1612,12 @@ impl Explorer {
         self.location.replace(target);
         self.prefix.take();
         self.pending_select.replace(select);
+        self.thumbnails.borrow_mut().clear();
         let mut actions = DragAction::COPY;
         if !self.in_trash() {
             actions |= DragAction::MOVE | DragAction::LINK;
         }
-        for view in [
-            self.list_view.upcast_ref::<gtk::Widget>(),
-            self.icon_view.upcast_ref(),
-        ] {
-            view.drag_source_set(ModifierType::BUTTON1_MASK, &[], actions);
-            view.drag_source_add_uri_targets();
-        }
+        self.drag_source.set_actions(actions);
         self.sizer.reset();
         self.reload();
         let (index, last) = {
@@ -1367,6 +1658,7 @@ impl Explorer {
     /// Tras copiar, mover o borrar: los tamaños ya medidos pueden no valer.
     fn files_changed(self: &Rc<Self>) {
         self.sizer.forget();
+        self.thumbnails.borrow_mut().clear();
         self.reload();
     }
 
@@ -1403,7 +1695,7 @@ impl Explorer {
     }
 
     fn update_pathbar(self: &Rc<Self>) {
-        for child in self.crumbs.children() {
+        while let Some(child) = self.crumbs.first_child() {
             self.crumbs.remove(&child);
         }
         // Texto, carpeta a la que lleva e icono.
@@ -1449,27 +1741,29 @@ impl Explorer {
         let last = parts.len() - 1;
         for (index, (label, target, icon_name)) in parts.into_iter().enumerate() {
             if index > 0 {
-                self.crumbs
-                    .pack_start(&left_label("›", "crumb-sep"), false, false, 2);
+                let separator = left_label("›", "crumb-sep");
+                separator.set_margin_start(2);
+                separator.set_margin_end(2);
+                self.crumbs.append(&separator);
             }
             let button = gtk::Button::new();
-            button.set_relief(gtk::ReliefStyle::None);
-            button.style_context().add_class("crumb");
+            button.set_has_frame(false);
+            button.add_css_class("crumb");
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             if let Some(name) = icon_name {
-                content.pack_start(&icon(name, gtk::IconSize::Menu), false, false, 0);
+                content.append(&gtk::Image::from_icon_name(name));
             }
             let text = gtk::Label::new(Some(&label));
             if index == last {
-                button.style_context().add_class("current");
+                button.add_css_class("current");
             } else if index > 0 {
                 // Solo las carpetas intermedias se recortan; la raíz y la actual se leen enteras.
                 text.set_ellipsize(pango::EllipsizeMode::Middle);
                 text.set_width_chars(label.chars().count().min(6) as i32);
                 text.set_max_width_chars(18);
             }
-            content.pack_start(&text, false, false, 0);
-            button.add(&content);
+            content.append(&text);
+            button.set_child(Some(&content));
             if let Some(target) = target {
                 button.set_tooltip_text(Some(&target.display().to_string()));
                 button.connect_clicked(clone!(
@@ -1483,18 +1777,15 @@ impl Explorer {
                 button.set_tooltip_text(Some("Ver la ruta completa"));
                 self.on_click(&button, Self::edit_path);
             }
-            self.crumbs.pack_start(&button, false, false, 0);
+            self.crumbs.append(&button);
         }
-        self.crumbs.show_all();
         self.show_crumbs();
     }
 
     // --- Lugares ------------------------------------------------------------
 
     fn refresh_places(self: &Rc<Self>) {
-        for child in self.places.children() {
-            self.places.remove(&child);
-        }
+        self.places.remove_all();
         self.place_rows.borrow_mut().clear();
         let mut sections = settings::sections(&settings::load()).into_iter();
         let Section { name, folders } = sections.next().expect("siempre hay una sección");
@@ -1534,7 +1825,6 @@ impl Explorer {
             "Sistema de archivos",
         );
         self.add_disks();
-        self.places.show_all();
         self.mark_place();
     }
 
@@ -1623,17 +1913,17 @@ impl Explorer {
         let target = path.map(|path| Location::Folder(path.into()));
         let content = self.add_place(label, target, icon_name, DEVICES, tooltip);
         if path.is_none() {
-            content.style_context().add_class("unmounted");
+            content.add_css_class("unmounted");
         } else if let Some(disk) = disk.clone() {
             let eject = icon_button("media-eject-symbolic", &format!("Expulsar {label}"));
-            eject.style_context().add_class("eject");
+            eject.add_css_class("eject");
             let label = label.to_owned();
             eject.connect_clicked(clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |_| this.use_disk(&label, disk.clone())
             ));
-            content.pack_end(&eject, false, false, 0);
+            content.append(&eject);
         }
         if let Some(place) = self.place_rows.borrow_mut().last_mut() {
             place.disk = disk;
@@ -1789,13 +2079,14 @@ impl Explorer {
         row.set_widget_name(section);
         row.set_tooltip_text(Some(tooltip));
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        content.pack_start(&icon(icon_name, gtk::IconSize::Menu), false, false, 0);
+        content.append(&gtk::Image::from_icon_name(icon_name));
         let text = gtk::Label::new(Some(label));
         text.set_xalign(0.0);
+        text.set_hexpand(true);
         text.set_ellipsize(pango::EllipsizeMode::End);
-        content.pack_start(&text, true, true, 0);
-        row.add(&content);
-        self.places.add(&row);
+        content.append(&text);
+        row.set_child(Some(&content));
+        self.places.append(&row);
         content
     }
 
@@ -1823,8 +2114,8 @@ impl Explorer {
         row.set_activatable(false);
         row.set_selectable(false);
         row.set_tooltip_text(Some("Clic derecho en una carpeta → Anclar en"));
-        row.add(&left_label("Vacía", "places-empty"));
-        self.places.add(&row);
+        row.set_child(Some(&left_label("Vacía", "places-empty")));
+        self.places.append(&row);
     }
 
     fn place_at(&self, row: Option<&gtk::ListBoxRow>) -> Option<Location> {
@@ -1841,8 +2132,11 @@ impl Explorer {
     }
 
     /// Pide el nombre de una sección; `current` es el que tiene si ya existe.
-    fn ask_section(&self, title: &str, current: &str) -> Option<String> {
-        let name = self.prompt(title, "Nombre de la sección:", current, false)?;
+    /// Pide el nombre de una sección; `current` es el que tiene si ya existe.
+    async fn ask_section(&self, title: &str, current: &str) -> Option<String> {
+        let name = self
+            .prompt(title, "Nombre de la sección:", current, false)
+            .await?;
         let name = name.trim();
         if name.is_empty() || name == current {
             return None;
@@ -1860,77 +2154,87 @@ impl Explorer {
         Some(name.into())
     }
 
+    /// Pregunta el nombre de una sección nueva y se lo pasa a `change`.
+    fn new_section(self: &Rc<Self>, change: impl FnOnce(&mut Vec<Section>, String) + 'static) {
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            if let Some(name) = this.ask_section("Nueva sección", "").await {
+                this.change_places(|all| change(all, name));
+            }
+        });
+    }
+
     /// «Anclar en ▸»: las secciones donde aún no está la carpeta y crear otra.
-    fn pin_item(self: &Rc<Self>, label: &str, folder: &Path) -> gtk::MenuItem {
-        let menu = gtk::Menu::new();
+    fn pin_submenu(self: &Rc<Self>, menu: &ContextMenu, label: &str, folder: &Path) {
+        let submenu = gio::Menu::new();
+        let known = gio::Menu::new();
         for section in settings::sections(&settings::load()) {
             if section.folders.iter().any(|known| known == folder) {
                 continue;
             }
             let folder = folder.to_owned();
             let name = section.name.clone();
-            self.menu_action(&menu, &section.name, move |this| {
-                this.change_places(|all| settings::pin(all, &folder, Some(&name)));
-            });
+            let pin = clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || this.change_places(|all| settings::pin(all, &folder, Some(&name)))
+            );
+            menu.add(&known, &section.name, "", pin);
         }
-        if !menu.children().is_empty() {
-            menu.append(&gtk::SeparatorMenuItem::new());
-        }
+        submenu.append_section(None, &known);
+        let other = gio::Menu::new();
         let folder = folder.to_owned();
-        self.menu_action(&menu, "Nueva sección…", move |this| {
-            if let Some(name) = this.ask_section("Nueva sección", "") {
-                this.change_places(|all| settings::pin(all, &folder, Some(&name)));
-            }
-        });
-        let item = gtk::MenuItem::with_label(label);
-        item.set_submenu(Some(&menu));
-        item
-    }
-
-    fn menu_action(
-        self: &Rc<Self>,
-        menu: &gtk::Menu,
-        label: &str,
-        action: impl Fn(&Rc<Self>) + 'static,
-    ) {
-        let item = gtk::MenuItem::with_label(label);
-        item.connect_activate(clone!(
+        let pin_in_new = clone!(
             #[weak(rename_to = this)]
             self,
-            move |_| action(&this)
-        ));
-        menu.append(&item);
+            move || {
+                let folder = folder.clone();
+                this.new_section(move |all, name| settings::pin(all, &folder, Some(&name)));
+            }
+        );
+        menu.add(&other, "Nueva sección…", "", pin_in_new);
+        submenu.append_section(None, &other);
+        menu.group.append_submenu(Some(label), &submenu);
     }
 
-    /// Clic derecho en la barra lateral, a la altura `y`.
-    fn places_popup(self: &Rc<Self>, y: i32) {
-        let menu = self.context_menu();
-        let row = self.places.row_at_y(y);
+    /// Clic derecho en la barra lateral, en ese punto.
+    fn places_popup(self: &Rc<Self>, x: f64, y: f64) {
+        let mut menu = ContextMenu::new();
+        let row = self.places.row_at_y(y as i32);
         let pinned = row
             .as_ref()
             .and_then(|row| usize::try_from(row.index()).ok())
             .is_some_and(|index| self.place_rows.borrow()[index].pinned);
         if let Some(Location::Folder(folder)) = self.place_at(row.as_ref()).filter(|_| pinned) {
-            menu.append(&self.pin_item("Mover a", &folder));
-            self.menu_action(&menu, "Quitar de la barra", move |this| {
-                this.change_places(|all| settings::pin(all, &folder, None));
-            });
-            menu.append(&gtk::SeparatorMenuItem::new());
+            self.pin_submenu(&menu, "Mover a", &folder);
+            let unpin = clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || this.change_places(|all| settings::pin(all, &folder, None))
+            );
+            menu.add(&menu.group, "Quitar de la barra", "", unpin);
+            menu.separate();
         }
         if let Some((label, disk)) = row.as_ref().and_then(|row| self.disk_at(row)) {
             let action = match disk {
                 Disk::Mount(_) | Disk::MountSystem(_) => "Montar",
                 Disk::Eject(_) | Disk::EjectSystem(_) => "Expulsar",
             };
-            self.menu_action(&menu, action, move |this| {
-                this.use_disk(&label, disk.clone())
-            });
-            menu.append(&gtk::SeparatorMenuItem::new());
+            let toggle = clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || this.use_disk(&label, disk.clone())
+            );
+            menu.add(&menu.group, action, "", toggle);
+            menu.separate();
         }
         // Sobre un título no hay fila: es el de la primera que venga debajo.
         let section = (0..)
             .map_while(|index| self.places.row_at_index(index))
-            .find(|row| row.allocation().y() + row.allocated_height() > y)
+            .find(|row| {
+                row.compute_bounds(&self.places)
+                    .is_some_and(|area| f64::from(area.y() + area.height()) > y)
+            })
             .map(|row| row.widget_name().to_string());
         let sections = settings::sections(&settings::load());
         let index = sections
@@ -1939,47 +2243,72 @@ impl Explorer {
         if let Some(index) = index {
             let Section { name, folders } = sections[index].clone();
             let old = name.clone();
-            self.menu_action(&menu, &format!("Renombrar «{name}»…"), move |this| {
-                if let Some(new) = this.ask_section("Renombrar sección", &old) {
-                    this.change_places(|all| {
-                        for section in all.iter_mut().filter(|section| section.name == old) {
-                            section.name.clone_from(&new);
-                        }
-                    });
-                }
-            });
+            let rename = clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || this.rename_section(old.clone())
+            );
+            menu.add(&menu.group, &format!("Renombrar «{name}»…"), "", rename);
             if index > 0 {
-                self.menu_action(&menu, &format!("Quitar «{name}»"), move |this| {
-                    if folders.is_empty() || this.confirm_section_removal(&name, folders.len()) {
-                        this.change_places(|all| all.retain(|section| section.name != name));
-                    }
-                });
+                let label = format!("Quitar «{name}»");
+                let remove = clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move || this.remove_section(name.clone(), folders.len())
+                );
+                menu.add(&menu.group, &label, "", remove);
             }
         }
-        self.menu_action(&menu, "Nueva sección…", |this| {
-            if let Some(name) = this.ask_section("Nueva sección", "") {
-                this.change_places(|all| {
+        let create = clone!(
+            #[weak(rename_to = this)]
+            self,
+            move || {
+                this.new_section(|all, name| {
                     all.push(Section {
                         name,
                         folders: Vec::new(),
                     });
                 });
             }
-        });
-        menu.show_all();
-        menu.popup_at_pointer(None);
+        );
+        menu.add(&menu.group, "Nueva sección…", "", create);
+        self.show_menu(menu, &self.places, x, y);
     }
 
-    fn confirm_section_removal(&self, name: &str, pins: usize) -> bool {
-        let text = format!(
-            "¿Quitar la sección «{name}»?\nSe desanclará lo que tiene ({}). Las carpetas no se borran.",
-            count(pins, "carpeta")
-        );
-        let dialog = self.message_dialog(gtk::MessageType::Question, gtk::ButtonsType::None, &text);
-        dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
-        dialog.add_button("Quitar", gtk::ResponseType::Ok);
-        dialog.set_default_response(gtk::ResponseType::Cancel);
-        run_dialog(&dialog) == gtk::ResponseType::Ok
+    fn rename_section(self: &Rc<Self>, old: String) {
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            if let Some(new) = this.ask_section("Renombrar sección", &old).await {
+                this.change_places(|all| {
+                    for section in all.iter_mut().filter(|section| section.name == old) {
+                        section.name.clone_from(&new);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Las secciones con carpetas ancladas preguntan antes de quitarse.
+    fn remove_section(self: &Rc<Self>, name: String, pins: usize) {
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            if pins > 0 {
+                let dialog = Dialog::message(
+                    &this.window,
+                    &format!("¿Quitar la sección «{name}»?"),
+                    &format!(
+                        "Se desanclará lo que tiene ({}). Las carpetas no se borran.",
+                        count(pins, "carpeta")
+                    ),
+                );
+                dialog.set_default(&dialog.button("Cancelar", "", Answer::Cancel));
+                dialog.button("Quitar", "", Answer::Accept);
+                if dialog.run().await != Answer::Accept {
+                    return;
+                }
+            }
+            this.change_places(|all| all.retain(|section| section.name != name));
+        });
     }
 
     fn mark_place(&self) {
@@ -1995,7 +2324,8 @@ impl Explorer {
     // --- Listado ------------------------------------------------------------
 
     fn reload(self: &Rc<Self>) {
-        self.sync(|| self.store.clear());
+        // Las filas miran `entries` en cuanto cambian los nombres: van siempre a la par.
+        self.sync(|| self.names.splice(0, self.names.n_items(), &[]));
         self.entries.replace(Vec::new());
         self.path_entry.set_text(&self.path_text());
         let title = if self.in_trash() {
@@ -2003,16 +2333,9 @@ impl Explorer {
         } else {
             base_name(&self.folder())
         };
-        self.window.set_title(&format!("AidyCExplorer — {title}"));
+        self.window
+            .set_title(Some(&format!("AidyCExplorer — {title}")));
         self.update_pathbar();
-        for (sort, column) in &self.columns {
-            column.set_sort_indicator(*sort == self.sort.get());
-            column.set_sort_order(if self.sort_desc.get() {
-                gtk::SortType::Descending
-            } else {
-                gtk::SortType::Ascending
-            });
-        }
         self.update_free_space();
 
         let listed = if self.in_trash() {
@@ -2050,20 +2373,12 @@ impl Explorer {
             .set_label(&format!("Empieza por «{prefix}»  ✕"));
         self.prefix_button.set_visible(!prefix.is_empty());
         self.sort_entries(&mut entries);
-        for entry in &entries {
-            self.store.insert_with_values(
-                None,
-                &[
-                    (COL_ICON, &list_icon(icon_of(entry))),
-                    (COL_NAME, &entry.name),
-                    (COL_SIZE, &self.size_text(entry)),
-                    (COL_MTIME, &fs::friendly_mtime(entry.mtime)),
-                    (COL_KIND, &fs::kind_label(&entry.path, entry.is_dir)),
-                ],
-            );
-        }
         self.entries.replace(entries);
-        self.fill_thumbnails();
+        {
+            let entries = self.entries.borrow();
+            let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+            self.sync(|| self.names.splice(0, 0, &names));
+        }
         self.sync_view_page();
         if let Some(path) = self.pending_select.take() {
             self.select_paths(&[path]);
@@ -2103,59 +2418,6 @@ impl Explorer {
         entries.sort_by_key(|entry| !entry.is_dir);
     }
 
-    /// Las miniaturas solo se leen del disco cuando se ven: en la vista de iconos.
-    fn fill_thumbnails(&self) {
-        if self.view_mode.get() != ViewMode::Icons {
-            return;
-        }
-        for (index, entry) in self.entries.borrow().iter().enumerate() {
-            let Some(row) = self.store.iter(&row_path(index)) else {
-                continue;
-            };
-            if self
-                .store
-                .value(&row, COL_PIXBUF as i32)
-                .get::<Option<Pixbuf>>()
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                let image = if entry.is_dir {
-                    None
-                } else {
-                    image_at(&entry.path, THUMB_SIZE)
-                };
-                let image = image.or_else(|| self.load_icon(icon_of(entry), ICON_VIEW_SIZE));
-                self.store.set(&row, &[(COL_PIXBUF, &image)]);
-            }
-        }
-    }
-
-    /// La imagen de un icono, sea del tema o un archivo.
-    fn load_icon(&self, icon: &str, size: i32) -> Option<Pixbuf> {
-        if icon.starts_with('/') {
-            image_at(Path::new(icon), size)
-        } else {
-            self.theme_icon(icon, size)
-        }
-    }
-
-    /// Icono del tema; se guarda porque una carpeta repite los mismos pocos.
-    fn theme_icon(&self, name: &str, size: i32) -> Option<Pixbuf> {
-        let load = |name| {
-            let theme = gtk::IconTheme::default()?;
-            theme
-                .load_icon(name, size, gtk::IconLookupFlags::USE_BUILTIN)
-                .ok()
-                .flatten()
-        };
-        let mut icons = self.icons.borrow_mut();
-        icons
-            .entry((name.to_owned(), size))
-            .or_insert_with(|| load(name).or_else(|| load("text-x-generic")))
-            .clone()
-    }
-
     /// Muestra la lista o los iconos, o un mensaje cuando no hay nada que listar.
     fn sync_view_page(&self) {
         if !self.entries.borrow().is_empty() {
@@ -2193,96 +2455,70 @@ impl Explorer {
                 "Arrastra archivos aquí o crea una carpeta nueva.",
             )
         };
-        self.empty_icon
-            .set_from_icon_name(Some(icon_name), gtk::IconSize::Dialog);
-        self.empty_icon.set_pixel_size(72);
+        self.empty_icon.set_icon_name(Some(icon_name));
         self.empty_title.set_text(title);
         self.empty_hint.set_text(hint);
         self.view_stack.set_visible_child_name("empty");
     }
 
     fn set_view_mode(self: &Rc<Self>, mode: ViewMode) {
-        let selected: Vec<PathBuf> = self
-            .selected()
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect();
         self.view_mode.set(mode);
-        self.fill_thumbnails();
+        self.attach_model();
         self.sync_view_page();
         self.sync(|| {
             self.list_mode_button.set_active(mode == ViewMode::List);
             self.icons_mode_button.set_active(mode == ViewMode::Icons);
         });
-        if !selected.is_empty() {
-            self.select_paths(&selected);
-        }
+        // La selección es común a las dos vistas; solo falta llevarla a la vista.
+        self.select_paths(&self.selected_paths());
         self.focus_view();
         self.save_settings();
+    }
+
+    /// Solo la vista visible tiene filas: así no se leen miniaturas que nadie ve.
+    fn attach_model(&self) {
+        let list = self.view_mode.get() == ViewMode::List;
+        self.list_view.set_model(list.then_some(&self.selection));
+        self.icon_view.set_model((!list).then_some(&self.selection));
     }
 
     fn focus_view(&self) {
         match self.view_mode.get() {
             ViewMode::List => self.list_view.grab_focus(),
             ViewMode::Icons => self.icon_view.grab_focus(),
-        }
+        };
     }
 
     // --- Selección ----------------------------------------------------------
 
     fn selected(&self) -> Vec<DirEntry> {
-        let mut rows: Vec<usize> = match self.view_mode.get() {
-            ViewMode::List => self
-                .list_view
-                .selection()
-                .selected_rows()
-                .0
-                .iter()
-                .map(row_index)
-                .collect(),
-            ViewMode::Icons => self
-                .icon_view
-                .selected_items()
-                .iter()
-                .map(row_index)
-                .collect(),
-        };
-        rows.sort_unstable();
+        let rows = self.selection.selection();
         let entries = self.entries.borrow();
-        rows.into_iter()
-            .filter_map(|row| entries.get(row).cloned())
+        (0..rows.size())
+            .filter_map(|index| entries.get(rows.nth(index as u32) as usize).cloned())
             .collect()
     }
 
     fn select_paths(&self, targets: &[PathBuf]) {
-        let rows: Vec<gtk::TreePath> = self
+        let rows: Vec<u32> = self
             .entries
             .borrow()
             .iter()
             .enumerate()
             .filter(|(_, entry)| targets.contains(&entry.path))
-            .map(|(index, _)| row_path(index))
+            .map(|(index, _)| index as u32)
             .collect();
-        self.sync(|| match self.view_mode.get() {
-            ViewMode::List => {
-                let selection = self.list_view.selection();
-                selection.unselect_all();
-                rows.iter().for_each(|row| selection.select_path(row));
-                if let Some(first) = rows.first() {
-                    self.list_view.scroll_to_cell(
-                        Some(first),
-                        None::<&gtk::TreeViewColumn>,
-                        true,
-                        0.3,
-                        0.0,
-                    );
-                }
+        self.sync(|| {
+            self.selection.unselect_all();
+            for row in &rows {
+                self.selection.select_item(*row, false);
             }
-            ViewMode::Icons => {
-                self.icon_view.unselect_all();
-                rows.iter().for_each(|row| self.icon_view.select_path(row));
-                if let Some(first) = rows.first() {
-                    self.icon_view.scroll_to_path(first, true, 0.3, 0.0);
+            if let Some(first) = rows.first() {
+                // También el foco, para que las flechas sigan desde ahí.
+                let flags = gtk::ListScrollFlags::FOCUS;
+                match self.view_mode.get() {
+                    ViewMode::List => self.list_view.scroll_to(*first, None, flags, None),
+                    ViewMode::Icons => self.icon_view.scroll_to(*first, flags, None),
                 }
             }
         });
@@ -2318,12 +2554,17 @@ impl Explorer {
 
     fn update_row_size(&self, path: &Path) {
         let entries = self.entries.borrow();
-        let Some(index) = entries.iter().position(|entry| entry.path == path) else {
+        let Some(row) = entries.iter().position(|entry| entry.path == path) else {
             return;
         };
-        if let Some(row) = self.store.iter(&row_path(index)) {
-            self.store
-                .set(&row, &[(COL_SIZE, &self.size_text(&entries[index]))]);
+        // Al desplazar la lista, la etiqueta pudo pasar a otra fila.
+        if let Some(label) = self
+            .size_labels
+            .borrow()
+            .get(&(row as u32))
+            .filter(|label| label.widget_name() == row.to_string())
+        {
+            label.set_text(&self.size_text(&entries[row]));
         }
     }
 
@@ -2445,19 +2686,14 @@ impl Explorer {
     }
 
     fn preview_icon(&self, name: &str) {
-        match self.load_icon(name, PREVIEW_ICON) {
-            Some(image) => self.preview_image.set_from_pixbuf(Some(&image)),
-            None => self
-                .preview_image
-                .set_from_icon_name(Some(name), gtk::IconSize::Dialog),
-        }
+        set_icon(&self.preview_image, name, PREVIEW_ICON);
     }
 
     fn update_preview(&self) {
         let rows = self.selected();
         self.preview_actions.set_visible(rows.len() == 1);
-        self.preview_meta.hide();
-        self.sizes_button.hide();
+        self.preview_meta.set_visible(false);
+        self.sizes_button.set_visible(false);
         match rows.as_slice() {
             [] => self.preview_folder(),
             [entry] => self.preview_entry(entry),
@@ -2555,7 +2791,10 @@ impl Explorer {
         self.preview_open
             .set_label(if plays_here { "Reproducir" } else { "Abrir" });
         match image_at(path, PREVIEW_MAX) {
-            Some(image) => self.preview_image.set_from_pixbuf(Some(&image)),
+            Some(image) => {
+                self.preview_image.set_pixel_size(PREVIEW_MAX);
+                self.preview_image.set_paintable(Some(&image));
+            }
             None => self.preview_icon(fs::icon_name(entry)),
         }
         self.preview_meta.set_visible(plays_here);
@@ -2572,8 +2811,8 @@ impl Explorer {
 
     // --- Abrir --------------------------------------------------------------
 
-    fn activate(self: &Rc<Self>, row: &gtk::TreePath) {
-        let entry = self.entries.borrow().get(row_index(row)).cloned();
+    fn activate(self: &Rc<Self>, row: u32) {
+        let entry = self.entries.borrow().get(row as usize).cloned();
         if let Some(entry) = entry {
             self.open(&entry);
         }
@@ -2611,25 +2850,23 @@ impl Explorer {
     }
 
     fn ask_archive(self: &Rc<Self>, entry: &DirEntry) {
-        let text = format!(
-            "¿Extraer «{}»?\nSe extraerá en esta misma carpeta, sin reemplazar nada.",
-            entry.name
-        );
-        let dialog = self.message_dialog(gtk::MessageType::Question, gtk::ButtonsType::None, &text);
-        dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
-        dialog.add_button("Abrir con…", gtk::ResponseType::No);
-        dialog
-            .add_button("Extraer aquí", gtk::ResponseType::Ok)
-            .style_context()
-            .add_class("suggested-action");
-        dialog.set_default_response(gtk::ResponseType::Ok);
-        match run_dialog(&dialog) {
-            gtk::ResponseType::Ok => {
-                self.queue_extractions(vec![entry.path.clone()], self.folder());
+        let (this, entry) = (self.clone(), entry.clone());
+        glib::spawn_future_local(async move {
+            let dialog = Dialog::message(
+                &this.window,
+                &format!("¿Extraer «{}»?", entry.name),
+                "Se extraerá en esta misma carpeta, sin reemplazar nada.",
+            );
+            dialog.button("Cancelar", "", Answer::Cancel);
+            dialog.button("Abrir con…", "", Answer::Other);
+            let extract = dialog.button("Extraer aquí", "suggested-action", Answer::Accept);
+            dialog.set_default(&extract);
+            match dialog.run().await {
+                Answer::Accept => this.queue_extractions(vec![entry.path], this.folder()),
+                Answer::Other => this.open_with_selected(),
+                _ => {}
             }
-            gtk::ResponseType::No => self.open_with_selected(),
-            _ => {}
-        }
+        });
     }
 
     fn extract_here(self: &Rc<Self>) {
@@ -2637,22 +2874,17 @@ impl Explorer {
     }
 
     fn extract_to(self: &Rc<Self>) {
-        let paths = self.selected_paths();
-        let dialog = gtk::FileChooserDialog::with_buttons(
-            Some("Extraer en…"),
-            Some(&self.window),
-            gtk::FileChooserAction::SelectFolder,
-            &[
-                ("Cancelar", gtk::ResponseType::Cancel),
-                ("Extraer", gtk::ResponseType::Ok),
-            ],
-        );
-        style_dialog(&dialog);
-        dialog.set_current_folder(self.folder());
-        let (response, dest) = run_form(&dialog, || dialog.filename());
-        if let Some(dest) = dest.filter(|_| response == gtk::ResponseType::Ok) {
-            self.queue_extractions(paths, dest);
-        }
+        let (this, paths) = (self.clone(), self.selected_paths());
+        glib::spawn_future_local(async move {
+            let dialog = gtk::FileDialog::new();
+            dialog.set_title("Extraer en…");
+            dialog.set_accept_label(Some("Extraer"));
+            dialog.set_initial_folder(Some(&gio::File::for_path(this.folder())));
+            let chosen = dialog.select_folder_future(Some(&this.window)).await;
+            if let Some(dest) = chosen.ok().and_then(|folder| folder.path()) {
+                this.queue_extractions(paths, dest);
+            }
+        });
     }
 
     /// Se extrae de uno en uno; los demás esperan.
@@ -2676,7 +2908,9 @@ impl Explorer {
                 let result = archives::extract(&path, &target, password.as_deref(), &cancelled);
                 glib::idle_add_once(move || {
                     if let Some(explorer) = EXPLORER.with_borrow(Weak::upgrade) {
-                        explorer.on_extracted(result);
+                        glib::spawn_future_local(async move {
+                            explorer.on_extracted(result).await;
+                        });
                     }
                 });
             });
@@ -2724,15 +2958,15 @@ impl Explorer {
         }
     }
 
-    fn on_extracted(self: &Rc<Self>, result: Result<PathBuf, archives::Error>) {
-        let job = self.extraction.borrow();
-        let Some((archive, dest)) = job
+    async fn on_extracted(self: &Rc<Self>, result: Result<PathBuf, archives::Error>) {
+        let job = self
+            .extraction
+            .borrow()
             .as_ref()
-            .map(|job| (job.archive.clone(), job.dest.clone()))
-        else {
+            .map(|job| (job.archive.clone(), job.dest.clone()));
+        let Some((archive, dest)) = job else {
             return; // la ventana se cerró
         };
-        drop(job);
         let name = base_name(&archive);
         match result {
             Ok(path) => {
@@ -2749,17 +2983,24 @@ impl Explorer {
                 if wrong {
                     label = format!("La contraseña no es correcta. {label}");
                 }
-                let password = self.prompt("Archivo con contraseña", &label, "", true);
+                let password = self
+                    .prompt("Archivo con contraseña", &label, "", true)
+                    .await;
                 if let Some(password) = password.filter(|password| !password.is_empty()) {
                     self.extract_queue
                         .borrow_mut()
                         .push_front((archive, dest, Some(password)));
                 }
             }
-            Err(archives::Error::Failed(error)) => self.error(&format!("{name}\n\n{error}")),
+            Err(archives::Error::Failed(error)) => {
+                self.error_dialog(&format!("{name}\n\n{error}")).run().await;
+            }
         }
-        // Hasta aquí sigue puesta: lo que se pida con un diálogo abierto espera su turno.
-        self.next_extraction();
+        // Al cerrar la ventana con el diálogo abierto ya no hay nada que seguir.
+        if self.extraction.borrow().is_some() {
+            // Hasta aquí sigue puesta: lo que se pida con un diálogo abierto espera su turno.
+            self.next_extraction();
+        }
     }
 
     fn open_terminal(self: &Rc<Self>) {
@@ -2835,19 +3076,40 @@ impl Explorer {
             })
         };
 
+        let this = self.clone();
+        let entry = entry.clone();
+        glib::spawn_future_local(async move {
+            let chosen = this
+                .choose_app(&entry, archive, &apps, suggested, current)
+                .await;
+            if let Some((index, always)) = chosen {
+                this.open_in(
+                    &entry,
+                    apps[index].as_ref(),
+                    always.then_some(content),
+                    ours,
+                );
+            }
+        });
+    }
+
+    /// Devuelve la fila elegida y si hay que usarla siempre.
+    async fn choose_app(
+        &self,
+        entry: &DirEntry,
+        archive: bool,
+        apps: &[Option<gio::AppInfo>],
+        suggested: usize,
+        current: Option<usize>,
+    ) -> Option<(usize, bool)> {
         let dialog = self.form_dialog("Abrir con…", "Abrir");
-        dialog.set_default_size(420, 460);
-        let area = dialog.content_area();
-        area.set_border_width(12);
-        area.set_spacing(8);
-        let label = gtk::Label::new(Some(&format!("Abrir «{}» con:", entry.name)));
-        label.set_xalign(0.0);
+        dialog.window.set_default_size(420, 460);
+        let label = left_label(&format!("Abrir «{}» con:", entry.name), "dialog-text");
         label.set_ellipsize(pango::EllipsizeMode::Middle);
-        area.pack_start(&label, false, false, 0);
+        dialog.area.append(&label);
         let search = gtk::SearchEntry::new();
         search.set_placeholder_text(Some("Buscar un programa"));
-        search.set_activates_default(true);
-        area.pack_start(&search, false, false, 0);
+        dialog.area.append(&search);
 
         let own_name = if archive {
             "Extraer con AidyCExplorer"
@@ -2857,21 +3119,21 @@ impl Explorer {
         let list = gtk::ListBox::new();
         list.set_activate_on_single_click(false);
         let mut names = Vec::new();
-        for app in &apps {
+        for app in apps {
             let name = app.as_ref().map_or_else(|| own_name.into(), app_label);
             let image = match app.as_ref().and_then(|app| app.icon()) {
-                Some(icon) => gtk::Image::from_gicon(&icon, gtk::IconSize::LargeToolbar),
-                None if app.is_none() => gtk::Image::from_pixbuf(logo_pixbuf(LIST_ICON).as_ref()),
-                None => icon("application-x-executable", gtk::IconSize::LargeToolbar),
+                Some(icon) => gtk::Image::from_gicon(&icon),
+                None if app.is_none() => logo(LIST_ICON),
+                None => gtk::Image::from_icon_name("application-x-executable"),
             };
             image.set_pixel_size(LIST_ICON);
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            content.pack_start(&image, false, false, 0);
-            content.pack_start(&left_label(&name, "app-name"), true, true, 0);
-            list.add(&content);
+            content.append(&image);
+            content.append(&left_label(&name, "app-name"));
+            list.append(&content);
             names.push(name.to_lowercase());
         }
-        list.set_header_func(Some(Box::new(move |row, before| {
+        list.set_header_func(move |row, before| {
             let group = |row: &gtk::ListBoxRow| (row.index() as usize) < suggested;
             if before.is_some_and(|before| group(before) == group(row)) {
                 row.set_header(gtk::Widget::NONE);
@@ -2882,11 +3144,9 @@ impl Explorer {
             } else {
                 "TODOS LOS DEMÁS"
             };
-            let header = left_label(title, "places-header");
-            header.show();
-            row.set_header(Some(&header));
-        })));
-        let matches = clone!(
+            row.set_header(Some(&left_label(title, "places-header")));
+        });
+        let matches = Rc::new(clone!(
             #[weak]
             search,
             #[upgrade_or]
@@ -2894,12 +3154,11 @@ impl Explorer {
             move |row: &gtk::ListBoxRow| {
                 names[row.index() as usize].contains(search.text().trim().to_lowercase().as_str())
             }
-        );
-        let matches = Rc::new(matches);
-        list.set_filter_func(Some(Box::new({
+        ));
+        list.set_filter_func({
             let matches = matches.clone();
             move |row| matches(row)
-        })));
+        });
         search.connect_changed(clone!(
             #[weak]
             list,
@@ -2911,31 +3170,42 @@ impl Explorer {
                 list.select_row(first.as_ref());
             }
         ));
-        list.connect_row_activated(clone!(
-            #[weak]
-            dialog,
-            move |_, _| dialog.response(gtk::ResponseType::Ok)
+        let accept = dialog.window.default_widget();
+        let accept = move || {
+            if let Some(button) = &accept {
+                button.activate();
+            }
+        };
+        search.connect_activate(clone!(
+            #[strong]
+            accept,
+            move |_| accept()
         ));
+        list.connect_row_activated(move |_, _| accept());
         list.select_row(list.row_at_index(current.unwrap_or(0) as i32).as_ref());
         let scroll = scrolled(&list, gtk::PolicyType::Never);
-        area.pack_start(&scroll, true, true, 0);
+        scroll.set_vexpand(true);
+        dialog.area.append(&scroll);
         let remember = gtk::CheckButton::with_label("Usar siempre para este tipo de archivo");
-        area.pack_start(&remember, false, false, 0);
-        dialog.show_all();
+        dialog.area.append(&remember);
+        search.grab_focus();
 
-        let (response, (chosen, always)) = run_form(&dialog, || {
-            (
-                list.selected_row().map(|row| row.index() as usize),
-                remember.is_active(),
-            )
-        });
-        let Some(app) = chosen
-            .filter(|_| response == gtk::ResponseType::Ok)
-            .map(|index| &apps[index])
-        else {
-            return;
-        };
-        if always {
+        let answer = dialog.run().await;
+        list.selected_row()
+            .filter(|_| answer == Answer::Accept)
+            .map(|row| (row.index() as usize, remember.is_active()))
+    }
+
+    /// Abre con `app`, o con el propio explorador si es `None`. Con `always` la deja puesta
+    /// para ese tipo; `ours` dice si el explorador también sabe abrirlo.
+    fn open_in(
+        self: &Rc<Self>,
+        entry: &DirEntry,
+        app: Option<&gio::AppInfo>,
+        always: Option<String>,
+        ours: bool,
+    ) {
+        if let Some(content) = always {
             let saved = match app {
                 Some(app) => app
                     .set_as_default_for_type(&content)
@@ -2955,7 +3225,7 @@ impl Explorer {
             self.update_preview();
         }
         let Some(app) = app else {
-            if archive {
+            if self.is_archive(entry) {
                 self.queue_extractions(vec![entry.path.clone()], self.folder());
                 return;
             }
@@ -2994,40 +3264,21 @@ impl Explorer {
             .map(|path| fs::uri_of(&path.canonicalize().unwrap_or(path.clone())))
             .collect();
         self.clipboard.replace((paths, cut));
-        const URIS: u32 = 0;
-        const GNOME: u32 = 1;
-        const TEXT: u32 = 2;
-        let targets = [
-            ("text/uri-list", URIS),
-            ("x-special/gnome-copied-files", GNOME),
-            ("text/plain", TEXT),
-            ("text/plain;charset=utf-8", TEXT),
-            ("UTF8_STRING", TEXT),
-        ]
-        .map(|(name, info)| gtk::TargetEntry::new(name, gtk::TargetFlags::empty(), info));
-        let total = uris.len();
-        let owned = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_with_data(
-            &targets,
-            move |_, data, info| {
-                let text = uris.join("\n");
-                match info {
-                    URIS => {
-                        data.set_uris(&uris.iter().map(String::as_str).collect::<Vec<_>>());
-                    }
-                    GNOME => {
-                        let verb = if cut { "cut" } else { "copy" };
-                        data.set(&data.target(), 8, format!("{verb}\n{text}").as_bytes());
-                    }
-                    _ => {
-                        data.set_text(&text);
-                    }
-                }
-            },
-        );
+        let text = uris.join("\n");
+        let verb = if cut { "cut" } else { "copy" };
+        let bytes = |kind: &str, content: String| {
+            gdk::ContentProvider::for_bytes(kind, &glib::Bytes::from_owned(content.into_bytes()))
+        };
+        let content = gdk::ContentProvider::new_union(&[
+            bytes("text/uri-list", uris.join("\r\n") + "\r\n"),
+            bytes("x-special/gnome-copied-files", format!("{verb}\n{text}")),
+            gdk::ContentProvider::for_value(&text.to_value()),
+        ]);
+        let owned = display().clipboard().set_content(Some(&content)).is_ok();
         self.status.set_text(&if owned {
             format!(
                 "{} al portapapeles",
-                count(total, if cut { "cortado" } else { "copiado" })
+                count(uris.len(), if cut { "cortado" } else { "copiado" })
             )
         } else {
             "No se pudo usar el portapapeles del sistema".into()
@@ -3041,7 +3292,7 @@ impl Explorer {
             .iter()
             .map(|path| path.display().to_string())
             .collect();
-        gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&text.join("\n"));
+        display().clipboard().set_text(&text.join("\n"));
         // Sustituye a los archivos copiados o cortados: «Pegar» ya no debe traerlos.
         self.clipboard.take();
         self.status.set_text(if paths.len() == 1 {
@@ -3098,12 +3349,15 @@ impl Explorer {
         if self.in_trash() {
             return;
         }
-        let Some(name) = self.prompt("Renombrar", "Nombre nuevo", &entry.name, false) else {
-            return;
-        };
-        if name != entry.name {
-            self.finish_naming(fs::rename_entry(&entry.path, &name));
-        }
+        let (this, entry) = (self.clone(), entry.clone());
+        glib::spawn_future_local(async move {
+            let name = this
+                .prompt("Renombrar", "Nombre nuevo", &entry.name, false)
+                .await;
+            if let Some(name) = name.filter(|name| *name != entry.name) {
+                this.finish_naming(fs::rename_entry(&entry.path, &name));
+            }
+        });
     }
 
     fn new_folder(self: &Rc<Self>) {
@@ -3111,14 +3365,20 @@ impl Explorer {
             self.error("No se pueden crear carpetas en la papelera");
             return;
         }
-        if let Some(name) = self.prompt(
-            "Nueva carpeta",
-            "Nombre de la carpeta",
-            "Carpeta nueva",
-            false,
-        ) {
-            self.finish_naming(fs::make_directory(&self.folder(), &name));
-        }
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let name = this
+                .prompt(
+                    "Nueva carpeta",
+                    "Nombre de la carpeta",
+                    "Carpeta nueva",
+                    false,
+                )
+                .await;
+            if let Some(name) = name {
+                this.finish_naming(fs::make_directory(&this.folder(), &name));
+            }
+        });
     }
 
     fn finish_naming(self: &Rc<Self>, result: std::io::Result<PathBuf>) {
@@ -3155,30 +3415,28 @@ impl Explorer {
             .map(|entry| entry.name.as_str())
             .collect();
         let more = if rows.len() > 6 { "…" } else { "" };
-        let dialog = self.message_dialog(
-            gtk::MessageType::Warning,
-            gtk::ButtonsType::None,
+        let dialog = Dialog::message(
+            &self.window,
             &format!("¿Eliminar {} para siempre?", count(rows.len(), "elemento")),
+            &format!(
+                "{}{more}\n\nNo se podrá recuperar desde la papelera.",
+                names.join(", ")
+            ),
         );
-        dialog.set_secondary_text(Some(&format!(
-            "{}{more}\n\nNo se podrá recuperar desde la papelera.",
-            names.join(", ")
-        )));
-        dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
-        dialog
-            .add_button("Eliminar", gtk::ResponseType::Ok)
-            .style_context()
-            .add_class("destructive-action");
-        dialog.set_default_response(gtk::ResponseType::Cancel);
-        if run_dialog(&dialog) == gtk::ResponseType::Ok {
-            let paths: Vec<PathBuf> = rows.into_iter().map(|entry| entry.path).collect();
-            let operation = if self.in_trash() {
-                fs::delete_trash_item
-            } else {
-                fs::delete_path
-            };
-            self.for_each(&paths, operation);
-        }
+        dialog.set_default(&dialog.button("Cancelar", "", Answer::Cancel));
+        dialog.button("Eliminar", "destructive-action", Answer::Accept);
+        let operation = if self.in_trash() {
+            fs::delete_trash_item
+        } else {
+            fs::delete_path
+        };
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            if dialog.run().await == Answer::Accept {
+                let paths: Vec<PathBuf> = rows.into_iter().map(|entry| entry.path).collect();
+                this.for_each(&paths, operation);
+            }
+        });
     }
 
     fn properties(self: &Rc<Self>) {
@@ -3197,118 +3455,121 @@ impl Explorer {
         let origin = entry.origin.as_ref().map_or_else(String::new, |origin| {
             format!("\nOrigen: {}", origin.display())
         });
-        let text = format!(
-            "{}\nTipo: {kind}\nTamaño: {size}\nRuta: {}{origin}",
-            entry.name,
+        let detail = format!(
+            "Tipo: {kind}\nTamaño: {size}\nRuta: {}{origin}",
             entry.path.display()
         );
-        let dialog = self.message_dialog(gtk::MessageType::Info, gtk::ButtonsType::None, &text);
+        let dialog = Dialog::message(&self.window, &entry.name, &detail);
         if entry.is_dir && !self.in_trash() {
-            dialog.add_button("Cambiar icono…", gtk::ResponseType::Apply);
+            dialog.button("Cambiar icono…", "", Answer::Other);
         }
-        dialog.add_button("Cerrar", gtk::ResponseType::Close);
-        dialog.set_default_response(gtk::ResponseType::Close);
-        if run_dialog(&dialog) == gtk::ResponseType::Apply {
-            self.change_folder_icon(entry);
-        }
+        dialog.set_default(&dialog.button("Cerrar", "", Answer::Cancel));
+        let (this, entry) = (self.clone(), entry.clone());
+        glib::spawn_future_local(async move {
+            if dialog.run().await == Answer::Other {
+                this.change_folder_icon(&entry).await;
+            }
+        });
     }
 
     // --- Icono de una carpeta -----------------------------------------------
 
-    fn change_folder_icon(self: &Rc<Self>, entry: &DirEntry) {
-        const IMAGE: gtk::ResponseType = gtk::ResponseType::Other(1);
-        const RESET: gtk::ResponseType = gtk::ResponseType::Other(2);
+    async fn change_folder_icon(self: &Rc<Self>, entry: &DirEntry) {
         // Solo carpetas que el tema tenga en grande: las demás se verían diminutas.
-        let mut icons: Vec<(String, Pixbuf)> = gtk::IconTheme::default()
-            .map_or_else(Vec::new, |theme| theme.list_icons(Some("Places")))
-            .into_iter()
-            .filter(|name| name.starts_with("folder") && !name.ends_with("-symbolic"))
-            .filter_map(|name| Some((name.to_string(), self.theme_icon(&name, ICON_VIEW_SIZE)?)))
-            .filter(|(_, image)| image.width() >= ICON_VIEW_SIZE / 2)
-            .collect();
-        icons.sort_by(|a, b| a.0.cmp(&b.0));
+        let theme = icon_theme();
+        let mut icons: Vec<glib::GString> = theme.icon_names();
+        icons.retain(|name| {
+            // -1 es un icono vectorial.
+            let large = |size: &i32| *size == -1 || *size >= ICON_VIEW_SIZE / 2;
+            name.starts_with("folder")
+                && !name.ends_with("-symbolic")
+                && theme.icon_sizes(name).iter().any(large)
+        });
+        icons.sort();
+        icons.dedup();
 
         let dialog = self.form_dialog("Icono de la carpeta", "Aceptar");
-        dialog.set_default_size(620, 460);
-        let mut extra = vec![dialog.add_button("Elegir una imagen…", IMAGE)];
+        dialog.window.set_default_size(620, 460);
         if entry.icon.is_some() {
-            extra.push(dialog.add_button("Quitar icono", RESET));
+            let reset = dialog.button("Quitar icono", "", Answer::Reset);
+            dialog
+                .buttons
+                .reorder_child_after(&reset, gtk::Widget::NONE);
         }
-        for button in extra {
-            if let Some(buttons) = button.parent().and_downcast::<gtk::ButtonBox>() {
-                buttons.set_child_secondary(&button, true);
+        let image = dialog.button("Elegir una imagen…", "", Answer::Other);
+        dialog
+            .buttons
+            .reorder_child_after(&image, gtk::Widget::NONE);
+        let label = left_label(&format!("Icono para «{}»:", entry.name), "dialog-text");
+        dialog.area.append(&label);
+
+        let names: Vec<&str> = icons.iter().map(|name| name.as_str()).collect();
+        let selection = gtk::SingleSelection::new(Some(gtk::StringList::new(&names)));
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(|_, item| {
+            if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
+                item.set_child(Some(&icon_cell()));
             }
-        }
-        let area = dialog.content_area();
-        area.set_border_width(12);
-        area.set_spacing(8);
-        let label = gtk::Label::new(Some(&format!("Icono para «{}»:", entry.name)));
-        label.set_xalign(0.0);
-        area.pack_start(&label, false, false, 0);
-
-        let store = gtk::ListStore::new(&[Pixbuf::static_type(), glib::Type::STRING]);
-        for (name, image) in &icons {
-            let label = name.trim_start_matches("folder").trim_matches(['-', '_']);
-            let label = if label.is_empty() { "normal" } else { label };
-            store.insert_with_values(None, &[(0, image), (1, &label)]);
-        }
-        let grid = gtk::IconView::with_model(&store);
-        grid.set_pixbuf_column(0);
-        grid.set_text_column(1);
-        grid.set_item_width(84);
-        fill_width(&grid);
-        grid.set_selection_mode(gtk::SelectionMode::Browse);
-        grid.connect_item_activated(clone!(
-            #[weak]
-            dialog,
-            move |_, _| dialog.response(gtk::ResponseType::Ok)
-        ));
+        });
+        factory.connect_bind(|_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let name = item.item().and_downcast::<gtk::StringObject>();
+            if let (Some(name), Some(cell)) = (name, item.child()) {
+                if let (Some(image), Some(label)) = cell_parts(&cell) {
+                    let name = name.string();
+                    set_icon(&image, &name, ICON_VIEW_SIZE);
+                    let short = name.trim_start_matches("folder").trim_matches(['-', '_']);
+                    label.set_text(if short.is_empty() { "normal" } else { short });
+                }
+            }
+        });
+        let grid = gtk::GridView::new(Some(selection.clone()), Some(factory));
+        grid.set_max_columns(40);
+        let accept = dialog.window.default_widget();
+        grid.connect_activate(move |_, _| {
+            if let Some(button) = &accept {
+                button.activate();
+            }
+        });
+        let scroll = scrolled(&grid, gtk::PolicyType::Never);
+        scroll.set_vexpand(true);
+        dialog.area.append(&scroll);
         let current = entry.icon.as_deref().unwrap_or("folder");
-        if let Some(index) = icons.iter().position(|(name, _)| name == current) {
-            grid.select_path(&row_path(index));
-            grid.scroll_to_path(&row_path(index), true, 0.5, 0.0);
+        if let Some(index) = names.iter().position(|name| *name == current) {
+            grid.scroll_to(index as u32, gtk::ListScrollFlags::SELECT, None);
         }
-        area.pack_start(&scrolled(&grid, gtk::PolicyType::Never), true, true, 0);
-        dialog.show_all();
 
-        let (response, chosen) = run_form(&dialog, || grid.selected_items().first().map(row_index));
-        let icon = match response {
-            gtk::ResponseType::Ok => match chosen {
-                Some(index) => Some(icons[index].0.clone()).filter(|name| name != "folder"),
+        let icon = match dialog.run().await {
+            Answer::Accept => match names.get(selection.selected() as usize) {
+                Some(name) => Some(name.to_string()).filter(|name| name != "folder"),
                 None => return,
             },
-            IMAGE => match self.choose_image() {
+            Answer::Other => match self.choose_image().await {
                 Some(path) => Some(path),
                 None => return,
             },
-            RESET => None,
-            _ => return,
+            Answer::Reset => None,
+            Answer::Cancel => return,
         };
         self.finish_naming(
             fs::set_folder_icon(&entry.path, icon.as_deref()).map(|()| entry.path.clone()),
         );
     }
 
-    fn choose_image(&self) -> Option<String> {
-        let dialog = gtk::FileChooserDialog::with_buttons(
-            Some("Elegir una imagen"),
-            Some(&self.window),
-            gtk::FileChooserAction::Open,
-            &[
-                ("Cancelar", gtk::ResponseType::Cancel),
-                ("Elegir", gtk::ResponseType::Ok),
-            ],
-        );
-        style_dialog(&dialog);
-        dialog.set_current_folder(
-            glib::user_special_dir(glib::UserDirectory::Pictures).unwrap_or_else(glib::home_dir),
-        );
+    async fn choose_image(&self) -> Option<String> {
         let filter = gtk::FileFilter::new();
         filter.set_name(Some("Imágenes"));
-        filter.add_pixbuf_formats();
-        dialog.add_filter(filter);
-        let (response, path) = run_form(&dialog, || dialog.filename());
-        let path = path.filter(|_| response == gtk::ResponseType::Ok)?;
+        filter.add_mime_type("image/*");
+        let dialog = gtk::FileDialog::new();
+        dialog.set_title("Elegir una imagen");
+        dialog.set_accept_label(Some("Elegir"));
+        dialog.set_default_filter(Some(&filter));
+        let folder =
+            glib::user_special_dir(glib::UserDirectory::Pictures).unwrap_or_else(glib::home_dir);
+        dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+        let path = dialog.open_future(Some(&self.window)).await.ok()?.path()?;
         if image_at(&path, LIST_ICON).is_none() {
             self.error("Esa imagen no se puede usar como icono");
             return None;
@@ -3325,217 +3586,184 @@ impl Explorer {
     // --- Arrastrar y soltar -------------------------------------------------
 
     fn connect_drops(self: &Rc<Self>) {
-        accept_files(&self.list_view, gtk::DestDefaults::empty());
-        accept_files(&self.icon_view, gtk::DestDefaults::empty());
-        accept_files(&self.places, gtk::DestDefaults::empty());
-
-        for view in [
-            self.list_view.upcast_ref::<gtk::Widget>(),
-            self.icon_view.upcast_ref(),
-        ] {
-            view.connect_drag_begin(clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |_, context| {
-                    this.press_path.take();
-                    let selected = this.selected();
-                    let icon = match selected.as_slice() {
-                        [entry] => fs::icon_name(entry),
-                        _ => "edit-copy",
-                    };
-                    context.drag_set_icon_name(icon, 0, 0);
-                }
-            ));
-            view.connect_drag_data_get(clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |view, _, data, _, _| {
-                    let uris: Vec<String> = this
-                        .selected_paths()
-                        .iter()
-                        .map(|path| fs::uri_of(path))
-                        .collect();
-                    data.set_uris(&uris.iter().map(String::as_str).collect::<Vec<_>>());
-                    view.stop_signal_emission_by_name("drag-data-get");
-                }
-            ));
-            view.connect_drag_end(clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |_, context| {
-                    if context.selected_action() == DragAction::MOVE {
-                        this.files_changed();
-                    }
-                }
-            ));
-        }
-
-        self.list_view.connect_drag_motion(clone!(
+        // Antes que la vista, para que arrastrar un archivo no empiece a seleccionar.
+        self.drag_source
+            .set_propagation_phase(gtk::PropagationPhase::Capture);
+        self.drag_source.connect_prepare(clone!(
             #[weak(rename_to = this)]
             self,
             #[upgrade_or]
-            false,
-            move |view, context, x, y, time| {
-                let mut row = this.folder_row_at(x, y);
-                let mut action = NO_ACTION;
-                if !this.in_trash() {
-                    let internal = context
-                        .drag_get_source_widget()
-                        .is_some_and(|source| source == *view);
-                    if internal
-                        && row
-                            .as_ref()
-                            .is_none_or(|row| view.selection().path_is_selected(row))
-                    {
-                        row = None;
-                    } else {
-                        action = this.drop_action(context, false);
-                    }
-                }
-                let position = match row {
-                    Some(_) => gtk::TreeViewDropPosition::IntoOrAfter,
-                    None => gtk::TreeViewDropPosition::Before,
+            None,
+            move |source, x, y| {
+                this.select_under(x, y)?;
+                let selected = this.selected();
+                let icon = match selected.as_slice() {
+                    [entry] => fs::icon_name(entry),
+                    _ => "edit-copy",
                 };
-                view.set_drag_dest_row(row.as_ref(), position);
-                context.drag_status(action, time);
-                true
+                let icon = icon_theme().lookup_icon(
+                    icon,
+                    &["text-x-generic"],
+                    32,
+                    source.widget().map_or(1, |view| view.scale_factor()),
+                    gtk::TextDirection::None,
+                    gtk::IconLookupFlags::empty(),
+                );
+                source.set_icon(Some(&icon), 0, 0);
+                let files: Vec<gio::File> = selected
+                    .iter()
+                    .map(|entry| gio::File::for_path(&entry.path))
+                    .collect();
+                let files = gdk::FileList::from_array(&files).to_value();
+                Some(gdk::ContentProvider::for_value(&files))
             }
         ));
-        self.icon_view.connect_drag_motion(clone!(
+        self.drag_source.connect_drag_end(clone!(
             #[weak(rename_to = this)]
             self,
-            #[upgrade_or]
-            false,
-            move |_, context, _, _, time| {
-                let action = if this.in_trash() {
-                    NO_ACTION
-                } else {
-                    this.drop_action(context, false)
-                };
-                context.drag_status(action, time);
-                true
-            }
-        ));
-        self.places.connect_drag_motion(clone!(
-            #[weak(rename_to = this)]
-            self,
-            #[upgrade_or]
-            false,
-            move |places, context, _, y, time| {
-                let row = places.row_at_y(y);
-                let action = match this.place_at(row.as_ref()) {
-                    Some(target) => this.drop_action(context, target == Location::Trash),
-                    None => NO_ACTION,
-                };
-                match row.filter(|_| action != NO_ACTION) {
-                    Some(row) => places.drag_highlight_row(&row),
-                    None => places.drag_unhighlight_row(),
+            move |_, drag, _| {
+                if drag.selected_action() == DragAction::MOVE {
+                    this.files_changed();
                 }
-                context.drag_status(action, time);
-                true
             }
         ));
-        self.places
-            .connect_drag_leave(|places, _, _| places.drag_unhighlight_row());
+        self.view_stack.add_controller(self.drag_source.clone());
 
-        self.list_view.connect_drag_drop(clone!(
+        let actions = DragAction::COPY | DragAction::MOVE;
+        let drop = gtk::DropTarget::new(gdk::FileList::static_type(), actions);
+        drop.connect_motion(clone!(
             #[weak(rename_to = this)]
             self,
             #[upgrade_or]
-            false,
-            move |view, context, x, y, time| {
+            NO_ACTION,
+            move |drop, x, y| {
                 let row = this.folder_row_at(x, y);
-                this.request_drop(view.upcast_ref(), context, this.drop_target(row), time)
+                let action = this.view_drop_action(drop, row.as_ref().map(|(row, _)| *row));
+                this.highlight(
+                    row.filter(|_| action != NO_ACTION)
+                        .map(|(_, widget)| widget),
+                );
+                action
             }
         ));
-        self.icon_view.connect_drag_drop(clone!(
+        drop.connect_leave(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| this.highlight(None)
+        ));
+        drop.connect_drop(clone!(
             #[weak(rename_to = this)]
             self,
             #[upgrade_or]
             false,
-            move |view, context, x, y, time| {
-                let row = view
-                    .dest_item_at_pos(x, y)
-                    .map(|(row, _)| row)
-                    .filter(|row| this.is_folder_row(row));
-                this.request_drop(view.upcast_ref(), context, this.drop_target(row), time)
+            move |drop, files, x, y| {
+                this.highlight(None);
+                let row = this.folder_row_at(x, y).map(|(row, _)| row);
+                let action = this.view_drop_action(drop, row);
+                this.receive(files, this.drop_destination(row), action)
             }
         ));
-        self.places.connect_drag_drop(clone!(
+        self.view_stack.add_controller(drop);
+
+        let drop = gtk::DropTarget::new(gdk::FileList::static_type(), actions);
+        let place_action =
+            |this: &Self, drop: &gtk::DropTarget, row: Option<&gtk::ListBoxRow>| match (
+                this.place_at(row),
+                drop.current_drop(),
+            ) {
+                (Some(target), Some(drop)) => this.drop_action(&drop, target == Location::Trash),
+                _ => NO_ACTION,
+            };
+        drop.connect_motion(clone!(
             #[weak(rename_to = this)]
             self,
             #[upgrade_or]
-            false,
-            move |places, context, _, y, time| {
-                places.drag_unhighlight_row();
-                let target = this.place_at(places.row_at_y(y).as_ref());
-                this.request_drop(places.upcast_ref(), context, target, time)
-            }
-        ));
-        for widget in [
-            self.list_view.upcast_ref::<gtk::Widget>(),
-            self.icon_view.upcast_ref(),
-            self.places.upcast_ref(),
-        ] {
-            widget.connect_drag_data_received(clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |widget, context, _, _, data, _, time| {
-                    widget.stop_signal_emission_by_name("drag-data-received");
-                    let paths = fs::paths_from_uris(&data.uris());
-                    let target = this.drop_dest.take();
-                    context.drag_finish(!paths.is_empty() && target.is_some(), false, time);
-                    if let Some(target) = target {
-                        this.transfer_later(
-                            paths,
-                            target,
-                            context.selected_action() == DragAction::MOVE,
-                        );
-                    }
+            NO_ACTION,
+            move |drop, _, y| {
+                let row = this.places.row_at_y(y as i32);
+                let action = place_action(&this, drop, row.as_ref());
+                match row.filter(|_| action != NO_ACTION) {
+                    Some(row) => this.places.drag_highlight_row(&row),
+                    None => this.places.drag_unhighlight_row(),
                 }
-            ));
+                action
+            }
+        ));
+        drop.connect_leave(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| this.places.drag_unhighlight_row()
+        ));
+        drop.connect_drop(clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[upgrade_or]
+            false,
+            move |drop, files, _, y| {
+                this.places.drag_unhighlight_row();
+                let row = this.places.row_at_y(y as i32);
+                let action = place_action(&this, drop, row.as_ref());
+                this.receive(files, this.place_at(row.as_ref()), action)
+            }
+        ));
+        self.places.add_controller(drop);
+    }
+
+    fn folder_row_at(&self, x: f64, y: f64) -> Option<(u32, gtk::Widget)> {
+        self.row_at(x, y).filter(|(row, _)| {
+            self.entries
+                .borrow()
+                .get(*row as usize)
+                .is_some_and(|entry| entry.is_dir)
+        })
+    }
+
+    /// Marca la carpeta en la que caería lo que se arrastra.
+    fn highlight(&self, row: Option<gtk::Widget>) {
+        if *self.drop_row.borrow() == row {
+            return;
         }
-    }
-
-    fn is_folder_row(&self, row: &gtk::TreePath) -> bool {
-        self.entries
-            .borrow()
-            .get(row_index(row))
-            .is_some_and(|entry| entry.is_dir)
-    }
-
-    fn folder_row_at(&self, x: i32, y: i32) -> Option<gtk::TreePath> {
-        let (row, _) = self.list_view.dest_row_at_pos(x, y)?;
-        row.filter(|row| self.is_folder_row(row))
+        if let Some(row) = &row {
+            row.add_css_class("drop-here");
+        }
+        if let Some(before) = self.drop_row.replace(row) {
+            before.remove_css_class("drop-here");
+        }
     }
 
     /// La carpeta bajo el puntero o, si no hay, la que se está viendo.
-    fn drop_target(&self, row: Option<gtk::TreePath>) -> Option<Location> {
+    fn drop_destination(&self, row: Option<u32>) -> Option<Location> {
         if self.in_trash() {
             return None;
         }
         let entries = self.entries.borrow();
-        let folder = row.and_then(|row| {
-            entries
-                .get(row_index(&row))
-                .map(|entry| Location::Folder(entry.path.clone()))
-        });
+        let folder = row
+            .and_then(|row| entries.get(row as usize))
+            .map(|entry| Location::Folder(entry.path.clone()));
         Some(folder.unwrap_or_else(|| self.location()))
     }
 
-    fn drop_action(&self, context: &gdk::DragContext, move_only: bool) -> DragAction {
-        let offered = context.actions();
+    fn view_drop_action(&self, target: &gtk::DropTarget, folder: Option<u32>) -> DragAction {
+        let Some(drop) = target.current_drop().filter(|_| !self.in_trash()) else {
+            return NO_ACTION;
+        };
+        // Lo que se arrastra ya está aquí, y no cabe dentro de sí mismo.
+        if drop.drag().is_some() && folder.is_none_or(|row| self.selection.is_selected(row)) {
+            return NO_ACTION;
+        }
+        self.drop_action(&drop, false)
+    }
+
+    fn drop_action(&self, drop: &gdk::Drop, move_only: bool) -> DragAction {
+        let offered = drop.actions();
         if move_only {
             return offered & DragAction::MOVE;
         }
-        let wanted = if context.drag_get_source_widget().is_some() {
-            if self.ctrl_held(context) {
-                DragAction::COPY
-            } else {
-                DragAction::MOVE
-            }
+        // Entre carpetas nuestras se mueve; lo que llega de otra app se copia.
+        let wanted = if drop.drag().is_some() && !self.ctrl_held(drop) {
+            DragAction::MOVE
         } else {
-            context.suggested_action()
+            DragAction::COPY
         };
         [wanted, DragAction::COPY, DragAction::MOVE]
             .into_iter()
@@ -3543,32 +3771,29 @@ impl Explorer {
             .unwrap_or(NO_ACTION)
     }
 
-    fn ctrl_held(&self, context: &gdk::DragContext) -> bool {
-        self.window.window().is_some_and(|window| {
-            window
-                .device_position(&context.device())
-                .3
-                .contains(ModifierType::CONTROL_MASK)
-        })
+    fn ctrl_held(&self, drop: &gdk::Drop) -> bool {
+        self.window
+            .surface()
+            .and_then(|surface| surface.device_position(&drop.device()))
+            .is_some_and(|(_, _, state)| state.contains(ModifierType::CONTROL_MASK))
     }
 
-    fn request_drop(
-        &self,
-        widget: &gtk::Widget,
-        context: &gdk::DragContext,
+    /// Falso si no hay nada que hacer con lo soltado.
+    fn receive(
+        self: &Rc<Self>,
+        files: &glib::Value,
         target: Option<Location>,
-        time: u32,
+        action: DragAction,
     ) -> bool {
-        match widget
-            .drag_dest_find_target(context, None)
-            .filter(|_| target.is_some())
-        {
-            Some(format) => {
-                self.drop_dest.replace(target);
-                widget.drag_get_data(context, &format, time);
-            }
-            None => context.drag_finish(false, false, time),
-        }
+        let Ok(files) = files.get::<gdk::FileList>() else {
+            return false;
+        };
+        let uris: Vec<glib::GString> = files.files().iter().map(|file| file.uri()).collect();
+        let paths = fs::paths_from_uris(&uris);
+        let Some(target) = target.filter(|_| action != NO_ACTION && !paths.is_empty()) else {
+            return false;
+        };
+        self.transfer_later(paths, target, action == DragAction::MOVE);
         true
     }
 
@@ -3607,52 +3832,13 @@ impl Explorer {
 
     // --- Ratón, menú y teclado ----------------------------------------------
 
-    fn on_list_button_press(self: &Rc<Self>, event: &gdk::EventButton) -> Propagation {
-        self.press_path.take();
-        let (x, y) = event.position();
-        let selection = self.list_view.selection();
-        let row = self
-            .list_view
-            .path_at_pos(x as i32, y as i32)
-            .and_then(|(row, ..)| row);
-        let was_selected = row
-            .as_ref()
-            .is_some_and(|row| selection.path_is_selected(row));
-        let modified = event
-            .state()
-            .intersects(ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK);
-        match event.button() {
-            // Clic sobre una selección múltiple: se espera a soltar, por si empieza a arrastrar.
-            1 if event.event_type() == gdk::EventType::ButtonPress
-                && !modified
-                && was_selected
-                && selection.count_selected_rows() > 1 =>
-            {
-                self.press_path.replace(row);
-                Propagation::Stop
-            }
-            3 => {
-                if let Some(row) = row.filter(|_| !was_selected) {
-                    selection.unselect_all();
-                    selection.select_path(&row);
-                }
-                self.popup(event);
-                Propagation::Stop
-            }
-            _ => Propagation::Proceed,
-        }
-    }
-
-    fn popup(self: &Rc<Self>, event: &gdk::EventButton) {
+    /// Clic derecho en la vista, en ese punto.
+    fn popup(self: &Rc<Self>, x: f64, y: f64) {
         let rows = self.selected();
         let trash = self.in_trash();
-        let (none, ctrl, shift) = (
-            ModifierType::empty(),
-            ModifierType::CONTROL_MASK,
-            ModifierType::SHIFT_MASK,
-        );
-        // Texto, acción, tecla y modificadores; cada grupo va separado.
-        let mut groups: Vec<Vec<(&str, Action, &str, ModifierType)>> = Vec::new();
+        // Texto, acción y tecla; cada grupo va separado.
+        type Item = (&'static str, Action, &'static str);
+        let mut groups: Vec<Vec<Item>> = Vec::new();
         if let Some(first) = rows.first() {
             let single = rows.len() == 1;
             let open = if single && self.plays_here(first) {
@@ -3660,13 +3846,12 @@ impl Explorer {
             } else {
                 "Abrir"
             };
-            let mut group: Vec<(&str, Action, &str, ModifierType)> =
-                vec![(open, Self::open_selected, "Return", none)];
+            let mut group: Vec<Item> = vec![(open, Self::open_selected, "Return")];
             if single && !first.is_dir {
-                group.push(("Abrir con…", Self::open_with_selected, "", none));
+                group.push(("Abrir con…", Self::open_with_selected, ""));
             }
             if single && first.is_dir && !trash {
-                group.push(("Abrir en terminal", Self::open_terminal, "", none));
+                group.push(("Abrir en terminal", Self::open_terminal, ""));
             }
             groups.push(group);
             if single && !first.is_dir && !trash && fs::is_wallpaper(&first.path) {
@@ -3674,32 +3859,31 @@ impl Explorer {
                     "Poner como fondo de pantalla",
                     Self::set_wallpaper,
                     "",
-                    none,
                 )]);
             }
         }
         if !rows.is_empty() && rows.iter().all(|row| self.is_archive(row)) {
             groups.push(vec![
-                ("Extraer aquí", Self::extract_here, "", none),
-                ("Extraer en…", Self::extract_to, "", none),
+                ("Extraer aquí", Self::extract_here, ""),
+                ("Extraer en…", Self::extract_to, ""),
             ]);
         }
         if trash {
             if !rows.is_empty() {
-                groups.push(vec![("Restaurar", Self::restore_selected, "", none)]);
+                groups.push(vec![("Restaurar", Self::restore_selected, "")]);
             }
         } else {
-            let mut edit: Vec<(&str, Action, &str, ModifierType)> = Vec::new();
+            let mut edit: Vec<Item> = Vec::new();
             if !rows.is_empty() {
-                edit.push(("Copiar", Self::copy, "c", ctrl));
-                edit.push(("Cortar", Self::cut, "x", ctrl));
-                edit.push(("Copiar ruta", Self::copy_path, "", none));
+                edit.push(("Copiar", Self::copy, "<Control>c"));
+                edit.push(("Cortar", Self::cut, "<Control>x"));
+                edit.push(("Copiar ruta", Self::copy_path, ""));
             }
             if !self.clipboard.borrow().0.is_empty() {
-                edit.push(("Pegar", Self::paste, "v", ctrl));
+                edit.push(("Pegar", Self::paste, "<Control>v"));
             }
             if rows.len() == 1 {
-                edit.push(("Renombrar…", Self::rename, "F2", none));
+                edit.push(("Renombrar…", Self::rename, "F2"));
             }
             if !edit.is_empty() {
                 groups.push(edit);
@@ -3707,74 +3891,63 @@ impl Explorer {
             groups.push(vec![(
                 "Nueva carpeta…",
                 Self::new_folder,
-                "n",
-                ctrl | shift,
+                "<Control><Shift>n",
             )]);
         }
         const DELETE: &str = "Eliminar definitivamente…";
         if rows.is_empty() {
-            let mut tail: Vec<(&str, Action, &str, ModifierType)> = Vec::new();
+            let mut tail: Vec<Item> = Vec::new();
             if !trash && !self.folders().is_empty() {
                 tail.push((
                     "Calcular tamaño de las carpetas",
                     Self::measure_all_folders,
                     "",
-                    none,
                 ));
             }
-            tail.push(("Actualizar", Self::refresh, "F5", none));
+            tail.push(("Actualizar", Self::refresh, "F5"));
             groups.push(tail);
         } else {
-            let mut danger: Vec<(&str, Action, &str, ModifierType)> = Vec::new();
+            let mut danger: Vec<Item> = Vec::new();
             if !trash {
-                danger.push(("Mover a la papelera", Self::trash_selected, "Delete", none));
+                danger.push(("Mover a la papelera", Self::trash_selected, "Delete"));
             }
-            danger.push((DELETE, Self::delete_selected, "Delete", shift));
+            danger.push((DELETE, Self::delete_selected, "<Shift>Delete"));
             groups.push(danger);
             if rows.len() == 1 {
-                groups.push(vec![("Propiedades", Self::properties, "", none)]);
+                groups.push(vec![("Propiedades", Self::properties, "")]);
             }
         }
 
-        let menu = self.context_menu();
+        let mut menu = ContextMenu::new();
         for (index, group) in groups.into_iter().enumerate() {
             if index > 0 {
-                menu.append(&gtk::SeparatorMenuItem::new());
+                menu.separate();
             }
-            for (label, action, key, modifiers) in group {
-                let item = gtk::MenuItem::with_label(label);
-                if let Some(text) = item
-                    .child()
-                    .and_downcast::<gtk::AccelLabel>()
-                    .filter(|_| !key.is_empty())
-                {
-                    text.set_accel(*gdk::keys::Key::from_name(key), modifiers);
-                }
-                if label == DELETE {
-                    item.style_context().add_class("danger");
-                }
-                item.connect_activate(clone!(
+            for (label, action, accel) in group {
+                let action = clone!(
                     #[weak(rename_to = this)]
                     self,
-                    move |_| action(&this)
-                ));
-                menu.append(&item);
+                    move || action(&this)
+                );
+                if label == DELETE {
+                    menu.add_danger(label, accel, action);
+                } else {
+                    menu.add(&menu.group, label, accel, action);
+                }
             }
             if let (0, [entry], false) = (index, rows.as_slice(), trash) {
                 if entry.is_dir {
-                    menu.append(&self.pin_item("Anclar en", &entry.path));
+                    self.pin_submenu(&menu, "Anclar en", &entry.path);
                 }
             }
         }
-        menu.show_all();
-        menu.popup_at_pointer(Some(event));
+        self.show_menu(menu, &self.view_stack, x, y);
     }
 
-    fn context_menu(&self) -> gtk::Menu {
-        let menu = gtk::Menu::new();
-        menu.style_context().add_class("explorer-menu");
-        menu.set_attach_widget(Some(&self.window));
-        menu
+    fn show_menu(&self, menu: ContextMenu, widget: &impl IsA<gtk::Widget>, x: f64, y: f64) {
+        if let Some(root) = self.window.child() {
+            menu.popup(&root, widget, x, y);
+        }
     }
 
     fn filter_prefix(self: &Rc<Self>, prefix: String) {
@@ -3795,16 +3968,10 @@ impl Explorer {
     }
 
     /// Una letra sobre la lista la filtra por cómo empiezan los nombres.
-    fn type_prefix(self: &Rc<Self>, event: &gdk::EventKey) -> Propagation {
-        let shortcuts = ModifierType::CONTROL_MASK
-            | ModifierType::MOD1_MASK
-            | ModifierType::MOD4_MASK
-            | ModifierType::SUPER_MASK;
-        let Some(char) = event
-            .keyval()
-            .to_unicode()
-            .filter(|char| !char.is_control())
-        else {
+    fn type_prefix(self: &Rc<Self>, key: Key, state: ModifierType) -> Propagation {
+        let shortcuts =
+            ModifierType::CONTROL_MASK | ModifierType::ALT_MASK | ModifierType::SUPER_MASK;
+        let Some(char) = key.to_unicode().filter(|char| !char.is_control()) else {
             return Propagation::Proceed;
         };
         let mut prefix = self.prefix.borrow().clone();
@@ -3812,7 +3979,7 @@ impl Explorer {
             prefix.clear();
         }
         // Un espacio suelto no filtra: pulsa el botón que tenga el foco.
-        if event.state().intersects(shortcuts) || (prefix.is_empty() && char.is_whitespace()) {
+        if state.intersects(shortcuts) || (prefix.is_empty() && char.is_whitespace()) {
             return Propagation::Proceed;
         }
         prefix.push(char);
@@ -3820,15 +3987,17 @@ impl Explorer {
         Propagation::Stop
     }
 
-    fn on_key(self: &Rc<Self>, event: &gdk::EventKey) -> Propagation {
-        let key = event.keyval().name().unwrap_or_default().to_lowercase();
-        let state = event.state();
+    fn on_key(self: &Rc<Self>, key: Key, state: ModifierType) -> Propagation {
+        if popover_has_focus(&self.window) {
+            return Propagation::Proceed;
+        }
+        let name = key.name().unwrap_or_default().to_lowercase();
         let ctrl = state.contains(ModifierType::CONTROL_MASK);
-        let alt = state.contains(ModifierType::MOD1_MASK);
+        let alt = state.contains(ModifierType::ALT_MASK);
         let shift = state.contains(ModifierType::SHIFT_MASK);
-        let searching = self.search.has_focus();
-        if searching || self.path_entry.has_focus() {
-            if key != "escape" {
+        let searching = has_focus_inside(&self.search);
+        if searching || has_focus_inside(&self.path_entry) {
+            if name != "escape" {
                 return Propagation::Proceed;
             }
             if searching && !self.search.text().is_empty() {
@@ -3840,7 +4009,7 @@ impl Explorer {
             return Propagation::Stop;
         }
         let filtering = !self.prefix.borrow().is_empty();
-        match key.as_str() {
+        match name.as_str() {
             "left" if alt => self.back(),
             "right" if alt => self.forward(),
             "up" if alt => self.up(),
@@ -3855,7 +4024,9 @@ impl Explorer {
             "2" if ctrl => self.set_view_mode(ViewMode::Icons),
             "l" if ctrl => self.edit_path(),
             "n" if ctrl && shift => self.new_folder(),
-            "f" if ctrl => self.search.grab_focus(),
+            "f" if ctrl => {
+                self.search.grab_focus();
+            }
             "h" if ctrl => self
                 .hidden_button
                 .set_active(!self.hidden_button.is_active()),
@@ -3870,91 +4041,51 @@ impl Explorer {
             "return" | "kp_enter" => self.open_selected(),
             "delete" | "kp_delete" if shift || self.in_trash() => self.delete_selected(),
             "delete" | "kp_delete" => self.trash_selected(),
-            _ => return self.type_prefix(event),
+            _ => return self.type_prefix(key, state),
         }
         Propagation::Stop
     }
 
     // --- Diálogos -----------------------------------------------------------
+    // --- Diálogos -----------------------------------------------------------
 
-    fn form_dialog(&self, title: &str, accept: &str) -> gtk::Dialog {
-        let dialog = gtk::Dialog::with_buttons(
-            Some(title),
-            Some(&self.window),
-            gtk::DialogFlags::empty(),
-            &[("Cancelar", gtk::ResponseType::Cancel)],
-        );
-        style_dialog(&dialog);
-        dialog
-            .add_button(accept, gtk::ResponseType::Ok)
-            .style_context()
-            .add_class("suggested-action");
-        dialog.set_default_response(gtk::ResponseType::Ok);
+    fn form_dialog(&self, title: &str, accept: &str) -> Dialog {
+        let dialog = Dialog::new(&self.window, title);
+        dialog.button("Cancelar", "", Answer::Cancel);
+        dialog.set_default(&dialog.button(accept, "suggested-action", Answer::Accept));
         dialog
     }
 
-    fn prompt(&self, title: &str, label: &str, text: &str, secret: bool) -> Option<String> {
+    async fn prompt(&self, title: &str, label: &str, text: &str, secret: bool) -> Option<String> {
         let dialog = self.form_dialog(title, "Aceptar");
-        dialog.set_default_size(380, 130);
-        let area = dialog.content_area();
-        area.set_border_width(16);
-        area.set_spacing(10);
-        let caption = gtk::Label::new(Some(label));
-        caption.set_xalign(0.0);
-        area.add(&caption);
+        dialog.window.set_default_size(380, -1);
+        dialog.area.append(&left_label(label, "dialog-text"));
         let entry = gtk::Entry::new();
         entry.set_text(text);
         entry.set_activates_default(true);
         entry.set_visibility(!secret);
-        area.add(&entry);
-        dialog.show_all();
+        dialog.area.append(&entry);
+        entry.grab_focus();
         // Al renombrar se selecciona el nombre sin la extensión.
         let stem = Path::new(text)
             .file_stem()
             .unwrap_or_default()
             .to_string_lossy();
         entry.select_region(0, stem.chars().count() as i32);
-        let (response, name) = run_form(&dialog, || entry.text().into());
-        (response == gtk::ResponseType::Ok).then_some(name)
+        let answer = dialog.run().await;
+        (answer == Answer::Accept).then(|| entry.text().into())
     }
 
-    fn message_dialog(
-        &self,
-        kind: gtk::MessageType,
-        buttons: gtk::ButtonsType,
-        text: &str,
-    ) -> gtk::MessageDialog {
-        let dialog = gtk::MessageDialog::new(
-            Some(&self.window),
-            gtk::DialogFlags::empty(),
-            kind,
-            buttons,
-            text,
-        );
-        style_dialog(&dialog);
+    fn error_dialog(&self, text: &str) -> Dialog {
+        let dialog = Dialog::message(&self.window, text, "");
+        dialog.set_default(&dialog.button("Cerrar", "", Answer::Cancel));
         dialog
     }
 
     fn error(&self, text: &str) {
-        run_dialog(&self.message_dialog(gtk::MessageType::Error, gtk::ButtonsType::Close, text));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn icon_columns_fill_the_width() {
-        for width in 0..2000 {
-            let gap = column_gap(width, 160);
-            let columns = (width + gap) / (160 + gap);
-            assert!(gap >= ICON_GAP);
-            // Con dos columnas o más solo queda el resto de la división.
-            if width >= 2 * 160 + ICON_GAP {
-                let left = width - columns * 160 - (columns - 1) * gap;
-                assert!((0..columns).contains(&left), "{width}: sobran {left}");
-            }
-        }
+        let dialog = self.error_dialog(text);
+        glib::spawn_future_local(async move {
+            dialog.run().await;
+        });
     }
 }

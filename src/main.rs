@@ -1,4 +1,4 @@
-//! AidyCExplorer: explorador de archivos ligero para GTK 3.
+//! AidyCExplorer: explorador de archivos ligero para GTK 4.
 
 mod archives;
 mod disks;
@@ -65,7 +65,6 @@ fn main() -> ExitCode {
         eprintln!("No se puede abrir AidyCExplorer: {error}");
         return ExitCode::FAILURE;
     }
-    gtk::gdk::set_program_class("aidycexplorer");
     ui::run(location.as_deref());
     ExitCode::SUCCESS
 }
