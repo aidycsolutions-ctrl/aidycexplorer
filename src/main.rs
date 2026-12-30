@@ -8,6 +8,7 @@ mod player;
 mod settings;
 mod sizes;
 mod ui;
+mod wallpaper;
 
 use std::ffi::OsString;
 use std::process::ExitCode;

@@ -6,6 +6,10 @@ funciona en cualquier distribución y se distribuye por separado.
 - Lugares habituales (inicio, escritorio, documentos, descargas) y discos montados.
 - Copiar, cortar, pegar, renombrar, carpeta nueva (`Ctrl+Mayús+N`) y papelera.
 - Copiar la ruta de un archivo o carpeta con clic derecho → Copiar ruta.
+- Poner una imagen (png, jpg o webp) como fondo de pantalla: clic derecho → Poner como fondo de
+  pantalla. Funciona en AidyCOS (lo guarda Jugoo), GNOME, KDE Plasma, Xfce, Cinnamon, MATE, LXQt y
+  LXDE. En Hyprland, Sway o i3 sin AidyCOS usa awww/swww, hyprpaper, swaybg o feh; con los tres
+  últimos dura hasta cerrar la sesión.
 - Arrastrar archivos a otra carpeta, a la barra de lugares o a otras apps (navegador, AidyChat…).
 - Barra de ruta con migas: clic en cualquier carpeta para volver a ella; `Ctrl+L` o el lápiz
   para escribir una ruta.

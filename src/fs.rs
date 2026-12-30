@@ -127,6 +127,11 @@ pub fn is_image(path: &Path) -> bool {
     )
 }
 
+/// Los formatos que entienden todos los programas que ponen el fondo.
+pub fn is_wallpaper(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "png" | "jpg" | "jpeg" | "webp")
+}
+
 /// Audio o vídeo que abre el reproductor integrado.
 pub fn media_kind(path: &Path) -> Option<Media> {
     match extension(path).as_str() {
