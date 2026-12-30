@@ -5,6 +5,7 @@ funciona en cualquier distribución y se distribuye por separado.
 
 - Lugares habituales (inicio, escritorio, documentos, descargas) y discos montados.
 - Copiar, cortar, pegar, renombrar, carpeta nueva (`Ctrl+Mayús+N`) y papelera.
+- Copiar la ruta de un archivo o carpeta con clic derecho → Copiar ruta.
 - Arrastrar archivos a otra carpeta, a la barra de lugares o a otras apps (navegador, AidyChat…).
 - Barra de ruta con migas: clic en cualquier carpeta para volver a ella; `Ctrl+L` o el lápiz
   para escribir una ruta.

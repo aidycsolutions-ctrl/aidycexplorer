@@ -3005,6 +3005,23 @@ impl Explorer {
         });
     }
 
+    /// La ruta como texto; si hay varias, una por línea.
+    fn copy_path(self: &Rc<Self>) {
+        let paths = self.selected_paths();
+        let text: Vec<String> = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&text.join("\n"));
+        // Sustituye a los archivos copiados o cortados: «Pegar» ya no debe traerlos.
+        self.clipboard.take();
+        self.status.set_text(if paths.len() == 1 {
+            "Ruta copiada al portapapeles"
+        } else {
+            "Rutas copiadas al portapapeles"
+        });
+    }
+
     fn paste(self: &Rc<Self>) {
         if self.in_trash() {
             self.error("No se puede pegar en la papelera");
@@ -3639,6 +3656,7 @@ impl Explorer {
             if !rows.is_empty() {
                 edit.push(("Copiar", Self::copy, "c", ctrl));
                 edit.push(("Cortar", Self::cut, "x", ctrl));
+                edit.push(("Copiar ruta", Self::copy_path, "", none));
             }
             if !self.clipboard.borrow().0.is_empty() {
                 edit.push(("Pegar", Self::paste, "v", ctrl));
