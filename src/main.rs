@@ -3,6 +3,7 @@
 mod fs;
 mod mime;
 mod player;
+mod settings;
 mod sizes;
 mod ui;
 

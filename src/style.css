@@ -141,7 +141,8 @@
 .explorer-sidebar row:selected image { color: @ax_cyan; }
 .explorer-sidebar row:selected label { color: #FFFFFF; font-weight: bold; }
 .explorer-sidebar row:drop(active) { box-shadow: inset 0 0 0 2px @ax_cyan; }
-.explorer-sidebar .places-header {
+.explorer-sidebar .places-empty { color: @ax_muted; font-style: italic; }
+.explorer-sidebar .places-header, .explorer-dialog .places-header {
     color: @ax_muted;
     font-size: 0.8em;
     font-weight: bold;
@@ -253,6 +254,10 @@
 }
 .aidycexplorer checkbutton check:checked { background-color: @ax_cyan; border-color: @ax_cyan; }
 .aidycexplorer.explorer-dialog treeview.view { background-color: @ax_field; padding: 6px 8px; }
+.aidycexplorer.explorer-dialog list { background-color: @ax_field; }
+.aidycexplorer.explorer-dialog list row { padding: 6px 10px; color: @ax_ink; }
+.aidycexplorer.explorer-dialog list row:hover { background-color: @ax_hover; }
+.aidycexplorer.explorer-dialog list row:selected { background-color: @ax_select; color: #FFFFFF; }
 .aidycexplorer.explorer-dialog scrolledwindow { border: 1px solid @ax_border; border-radius: 8px; }
 
 /* Diálogo para elegir un archivo */

@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
@@ -16,6 +16,7 @@ use gtk::{gdk, pango};
 
 use crate::fs::{self, count, human_size, DirEntry, Location};
 use crate::player;
+use crate::settings::{self, Section};
 use crate::sizes::FolderSizer;
 
 const MUTED: &str = "#9DB0B9"; // ax_muted de style.css
@@ -33,6 +34,19 @@ const ICON_VIEW_SIZE: i32 = 64;
 const THUMB_SIZE: i32 = 80;
 /// Separación mínima entre columnas de iconos.
 const ICON_GAP: i32 = 6;
+/// Se usa la primera instalada, si `$TERMINAL` no dice otra; todas abren en la carpeta
+/// desde la que se lanzan.
+const TERMINALS: [&str; 9] = [
+    "xdg-terminal-exec",
+    "kitty",
+    "alacritty",
+    "foot",
+    "ghostty",
+    "konsole",
+    "gnome-terminal",
+    "xfce4-terminal",
+    "xterm",
+];
 const PREVIEW_MAX: i32 = 232;
 const PREVIEW_ICON: i32 = 96;
 const NARROW: i32 = 900;
@@ -68,10 +82,13 @@ const SORT_NAMES: [(Sort, &str); 4] = [
     (Sort::Mtime, "mtime"),
 ];
 
-const SETTINGS: &str = "explorer";
+const DEVICES: &str = "Dispositivos";
 
-fn settings_file() -> PathBuf {
-    glib::user_config_dir().join("aidycexplorer/settings.ini")
+/// Lo que hay detrás de cada fila de la barra lateral.
+struct Place {
+    /// `None` en el aviso de una sección vacía.
+    target: Option<Location>,
+    pinned: bool,
 }
 
 #[derive(Default)]
@@ -128,7 +145,9 @@ struct Explorer {
     sizer: FolderSizer,
     location: RefCell<Location>,
     entries: RefCell<Vec<DirEntry>>,
-    place_locations: RefCell<Vec<Location>>,
+    /// GTK 3 no guarda los gestos: sin esto dejaría de funcionar.
+    places_click: gtk::GestureMultiPress,
+    place_rows: RefCell<Vec<Place>>,
     history: RefCell<History>,
     view_mode: Cell<ViewMode>,
     sort: Cell<Sort>,
@@ -143,8 +162,6 @@ struct Explorer {
     details_wanted: Cell<bool>,
     details_forced: Cell<bool>,
     layout_width: Cell<i32>,
-    /// Lo último escrito en las preferencias, para no repetirlo.
-    saved: RefCell<String>,
     icons: RefCell<HashMap<(String, i32), Option<Pixbuf>>>,
 }
 
@@ -375,7 +392,12 @@ fn app_label(app: &gio::AppInfo) -> String {
     app.display_name().into()
 }
 
-fn apps_for(content: &str) -> Vec<gio::AppInfo> {
+/// Las que declaran el tipo, cuántas son, y detrás todas las demás por nombre: muchas
+/// lo abren sin declararlo.
+fn apps_for(content: &str) -> (Vec<gio::AppInfo>, usize) {
+    let mut others: Vec<gio::AppInfo> = gio::AppInfo::all();
+    others.retain(|app| app.should_show());
+    others.sort_by_cached_key(|app| app_label(app).to_lowercase());
     let mut apps: Vec<gio::AppInfo> = Vec::new();
     let mut add = |candidates: Vec<gio::AppInfo>| {
         for app in candidates {
@@ -387,17 +409,12 @@ fn apps_for(content: &str) -> Vec<gio::AppInfo> {
                 apps.push(app);
             }
         }
-        apps.is_empty()
+        apps.len()
     };
     add(gio::AppInfo::recommended_for_type(content));
-    if add(gio::AppInfo::all_for_type(content)) {
-        // Instalaciones mínimas: nadie declara el tipo, pero alguna app abrirá una URI.
-        add(gio::AppInfo::all()
-            .into_iter()
-            .filter(|app| app.supports_uris() && app.should_show())
-            .collect());
-    }
-    apps
+    let suggested = add(gio::AppInfo::all_for_type(content));
+    add(others);
+    (apps, suggested)
 }
 
 fn mounted_places() -> Vec<(String, PathBuf)> {
@@ -456,6 +473,7 @@ impl Explorer {
             (name, value)
         });
 
+        let places = gtk::ListBox::new();
         let explorer = Rc::new(Self {
             window,
             store,
@@ -463,7 +481,8 @@ impl Explorer {
             icon_view,
             columns,
             view_stack: gtk::Stack::new(),
-            places: gtk::ListBox::new(),
+            places_click: gtk::GestureMultiPress::new(&places),
+            places,
             logo: gtk::Image::from_pixbuf(logo_pixbuf(30).as_ref()),
             back_button: icon_button("go-previous-symbolic", "Atrás (Alt+←)"),
             forward_button: icon_button("go-next-symbolic", "Adelante (Alt+→)"),
@@ -506,7 +525,7 @@ impl Explorer {
             }),
             location: RefCell::new(Location::Folder(glib::home_dir())),
             entries: RefCell::default(),
-            place_locations: RefCell::default(),
+            place_rows: RefCell::default(),
             history: RefCell::default(),
             view_mode: Cell::new(ViewMode::List),
             sort: Cell::new(Sort::Name),
@@ -519,7 +538,6 @@ impl Explorer {
             details_wanted: Cell::new(true),
             details_forced: Cell::new(false),
             layout_width: Cell::new(0),
-            saved: RefCell::default(),
             icons: RefCell::default(),
         });
         EXPLORER.set(Rc::downgrade(&explorer));
@@ -534,16 +552,14 @@ impl Explorer {
 
     /// Deja la ventana como estaba la última vez y devuelve la última carpeta.
     fn restore_settings(&self) -> Option<String> {
-        let keys = glib::KeyFile::new();
-        // La primera vez no hay archivo: valen los valores de siempre.
-        let _ = keys.load_from_file(settings_file(), glib::KeyFileFlags::NONE);
-        let read = |key, default| keys.boolean(SETTINGS, key).unwrap_or(default);
+        let keys = settings::load();
+        let read = |key, default| keys.boolean(settings::VIEW, key).unwrap_or(default);
         if read("icons", false) {
             self.view_mode.set(ViewMode::Icons);
         }
         self.details_wanted.set(read("details", true));
         self.sort_desc.set(read("descending", false));
-        let sort = keys.string(SETTINGS, "sort").unwrap_or_default();
+        let sort = keys.string(settings::VIEW, "sort").unwrap_or_default();
         if let Some((sort, _)) = SORT_NAMES.iter().find(|(_, name)| sort == *name) {
             self.sort.set(*sort);
         }
@@ -555,34 +571,30 @@ impl Explorer {
             self.hidden_button.set_active(read("hidden", false));
         });
         self.focus_view();
-        keys.string(SETTINGS, "folder").ok().map(Into::into)
+        keys.string(settings::VIEW, "folder").ok().map(Into::into)
     }
 
     /// Se guarda en cada cambio, para que un apagón o un cierre brusco no pierda nada.
     fn save_settings(&self) {
-        let keys = glib::KeyFile::new();
         let folder = match self.location() {
             Location::Trash => "trash://".into(),
             Location::Folder(path) => fs::uri_of(&path),
         };
-        keys.set_string(SETTINGS, "folder", &folder);
-        keys.set_boolean(SETTINGS, "hidden", self.hidden_button.is_active());
-        keys.set_boolean(SETTINGS, "details", self.details_wanted.get());
-        keys.set_boolean(SETTINGS, "icons", self.view_mode.get() == ViewMode::Icons);
-        if let Some((_, name)) = SORT_NAMES.iter().find(|(sort, _)| *sort == self.sort.get()) {
-            keys.set_string(SETTINGS, "sort", name);
-        }
-        keys.set_boolean(SETTINGS, "descending", self.sort_desc.get());
-        let text = String::from(keys.to_data());
-        if self.saved.replace(text.clone()) == text {
-            return;
-        }
-        let file = settings_file();
-        let folder = file.parent().unwrap_or(Path::new("/"));
-        let written = std::fs::create_dir_all(folder)
-            .map_err(|error| error.to_string())
-            .and_then(|()| keys.save_to_file(&file).map_err(|error| error.to_string()));
-        if let Err(error) = written {
+        let saved = settings::edit(|keys| {
+            keys.set_string(settings::VIEW, "folder", &folder);
+            for (key, value) in [
+                ("hidden", self.hidden_button.is_active()),
+                ("details", self.details_wanted.get()),
+                ("icons", self.view_mode.get() == ViewMode::Icons),
+                ("descending", self.sort_desc.get()),
+            ] {
+                keys.set_boolean(settings::VIEW, key, value);
+            }
+            if let Some((_, name)) = SORT_NAMES.iter().find(|(sort, _)| *sort == self.sort.get()) {
+                keys.set_string(settings::VIEW, "sort", name);
+            }
+        });
+        if let Err(error) = saved {
             eprintln!("No se pudieron guardar las preferencias: {error}");
         }
     }
@@ -660,6 +672,7 @@ impl Explorer {
                 row.set_header(gtk::Widget::NONE);
             } else if row.header().is_none() {
                 let header = left_label(&section.to_uppercase(), "places-header");
+                header.set_ellipsize(pango::EllipsizeMode::End);
                 header.show();
                 row.set_header(Some(&header));
             }
@@ -1098,6 +1111,12 @@ impl Explorer {
                 Propagation::Stop
             }
         ));
+        self.places_click.set_button(3);
+        self.places_click.connect_pressed(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_, _, _, y| this.places_popup(y as i32)
+        ));
         self.places.connect_row_activated(clone!(
             #[weak(rename_to = this)]
             self,
@@ -1367,7 +1386,9 @@ impl Explorer {
         for child in self.places.children() {
             self.places.remove(&child);
         }
-        self.place_locations.borrow_mut().clear();
+        self.place_rows.borrow_mut().clear();
+        let mut sections = settings::sections(&settings::load()).into_iter();
+        let Section { name, folders } = sections.next().expect("siempre hay una sección");
         for (label, path) in fs::user_places() {
             let icon = match label {
                 "Inicio" => "user-home-symbolic",
@@ -1379,21 +1400,28 @@ impl Explorer {
                 _ => "folder-videos-symbolic",
             };
             let tooltip = path.display().to_string();
-            self.add_place(label, Location::Folder(path), icon, "Lugares", &tooltip);
+            self.add_place(label, Location::Folder(path), icon, &name, &tooltip);
         }
         self.add_place(
             "Papelera",
             Location::Trash,
             "user-trash-symbolic",
-            "Lugares",
+            &name,
             "Archivos borrados",
         );
+        self.add_pins(&name, folders);
+        for Section { name, folders } in sections {
+            if folders.is_empty() {
+                self.add_empty_section(&name);
+            }
+            self.add_pins(&name, folders);
+        }
         let root = Location::Folder("/".into());
         self.add_place(
             "Equipo",
             root,
             "drive-harddisk-symbolic",
-            "Dispositivos",
+            DEVICES,
             "Sistema de archivos",
         );
         for (label, path) in mounted_places() {
@@ -1406,13 +1434,7 @@ impl Explorer {
                 "drive-harddisk-symbolic"
             };
             let tooltip = path.display().to_string();
-            self.add_place(
-                &label,
-                Location::Folder(path),
-                icon,
-                "Dispositivos",
-                &tooltip,
-            );
+            self.add_place(&label, Location::Folder(path), icon, DEVICES, &tooltip);
         }
         self.places.show_all();
         self.mark_place();
@@ -1426,6 +1448,10 @@ impl Explorer {
         section: &str,
         tooltip: &str,
     ) {
+        self.place_rows.borrow_mut().push(Place {
+            target: Some(target),
+            pinned: false,
+        });
         let row = gtk::ListBoxRow::new();
         row.set_widget_name(section);
         row.set_tooltip_text(Some(tooltip));
@@ -1436,23 +1462,187 @@ impl Explorer {
         text.set_ellipsize(pango::EllipsizeMode::End);
         content.pack_start(&text, true, true, 0);
         row.add(&content);
-        self.place_locations.borrow_mut().push(target);
+        self.places.add(&row);
+    }
+
+    fn add_pins(&self, section: &str, folders: Vec<PathBuf>) {
+        for path in folders {
+            let label = base_name(&path);
+            let tooltip = path.display().to_string();
+            let target = Location::Folder(path);
+            self.add_place(&label, target, "folder-symbolic", section, &tooltip);
+            if let Some(place) = self.place_rows.borrow_mut().last_mut() {
+                place.pinned = true;
+            }
+        }
+    }
+
+    /// El título de una sección cuelga de su primera fila, así que necesita al menos una.
+    fn add_empty_section(&self, section: &str) {
+        self.place_rows.borrow_mut().push(Place {
+            target: None,
+            pinned: false,
+        });
+        let row = gtk::ListBoxRow::new();
+        row.set_widget_name(section);
+        row.set_activatable(false);
+        row.set_selectable(false);
+        row.set_tooltip_text(Some("Clic derecho en una carpeta → Anclar en"));
+        row.add(&left_label("Vacía", "places-empty"));
         self.places.add(&row);
     }
 
     fn place_at(&self, row: Option<&gtk::ListBoxRow>) -> Option<Location> {
-        self.place_locations
-            .borrow()
-            .get(usize::try_from(row?.index()).ok()?)
-            .cloned()
+        let index = usize::try_from(row?.index()).ok()?;
+        self.place_rows.borrow().get(index)?.target.clone()
+    }
+
+    /// Guarda un cambio de la barra lateral y la vuelve a pintar.
+    fn change_places(&self, change: impl FnOnce(&mut Vec<Section>)) {
+        if let Err(error) = settings::edit_sections(change) {
+            self.error(&format!("No se pudo guardar la barra lateral:\n{error}"));
+        }
+        self.refresh_places();
+    }
+
+    /// Pide el nombre de una sección; `current` es el que tiene si ya existe.
+    fn ask_section(&self, title: &str, current: &str) -> Option<String> {
+        let name = self.prompt(title, "Nombre de la sección:", current)?;
+        let name = name.trim();
+        if name.is_empty() || name == current {
+            return None;
+        }
+        let taken = settings::sections(&settings::load())
+            .into_iter()
+            .map(|section| section.name)
+            .chain([DEVICES.into()])
+            .filter(|known| known != current)
+            .any(|known| known.to_lowercase() == name.to_lowercase());
+        if taken {
+            self.error(&format!("Ya hay una sección «{name}»"));
+            return None;
+        }
+        Some(name.into())
+    }
+
+    /// «Anclar en ▸»: las secciones donde aún no está la carpeta y crear otra.
+    fn pin_item(self: &Rc<Self>, label: &str, folder: &Path) -> gtk::MenuItem {
+        let menu = gtk::Menu::new();
+        for section in settings::sections(&settings::load()) {
+            if section.folders.iter().any(|known| known == folder) {
+                continue;
+            }
+            let folder = folder.to_owned();
+            let name = section.name.clone();
+            self.menu_action(&menu, &section.name, move |this| {
+                this.change_places(|all| settings::pin(all, &folder, Some(&name)));
+            });
+        }
+        if !menu.children().is_empty() {
+            menu.append(&gtk::SeparatorMenuItem::new());
+        }
+        let folder = folder.to_owned();
+        self.menu_action(&menu, "Nueva sección…", move |this| {
+            if let Some(name) = this.ask_section("Nueva sección", "") {
+                this.change_places(|all| settings::pin(all, &folder, Some(&name)));
+            }
+        });
+        let item = gtk::MenuItem::with_label(label);
+        item.set_submenu(Some(&menu));
+        item
+    }
+
+    fn menu_action(
+        self: &Rc<Self>,
+        menu: &gtk::Menu,
+        label: &str,
+        action: impl Fn(&Rc<Self>) + 'static,
+    ) {
+        let item = gtk::MenuItem::with_label(label);
+        item.connect_activate(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| action(&this)
+        ));
+        menu.append(&item);
+    }
+
+    /// Clic derecho en la barra lateral, a la altura `y`.
+    fn places_popup(self: &Rc<Self>, y: i32) {
+        let menu = self.context_menu();
+        let row = self.places.row_at_y(y);
+        let pinned = row
+            .as_ref()
+            .and_then(|row| usize::try_from(row.index()).ok())
+            .is_some_and(|index| self.place_rows.borrow()[index].pinned);
+        if let Some(Location::Folder(folder)) = self.place_at(row.as_ref()).filter(|_| pinned) {
+            menu.append(&self.pin_item("Mover a", &folder));
+            self.menu_action(&menu, "Quitar de la barra", move |this| {
+                this.change_places(|all| settings::pin(all, &folder, None));
+            });
+            menu.append(&gtk::SeparatorMenuItem::new());
+        }
+        // Sobre un título no hay fila: es el de la primera que venga debajo.
+        let section = (0..)
+            .map_while(|index| self.places.row_at_index(index))
+            .find(|row| row.allocation().y() + row.allocated_height() > y)
+            .map(|row| row.widget_name().to_string());
+        let sections = settings::sections(&settings::load());
+        let index = sections
+            .iter()
+            .position(|known| Some(&known.name) == section.as_ref());
+        if let Some(index) = index {
+            let Section { name, folders } = sections[index].clone();
+            let old = name.clone();
+            self.menu_action(&menu, &format!("Renombrar «{name}»…"), move |this| {
+                if let Some(new) = this.ask_section("Renombrar sección", &old) {
+                    this.change_places(|all| {
+                        for section in all.iter_mut().filter(|section| section.name == old) {
+                            section.name.clone_from(&new);
+                        }
+                    });
+                }
+            });
+            if index > 0 {
+                self.menu_action(&menu, &format!("Quitar «{name}»"), move |this| {
+                    if folders.is_empty() || this.confirm_section_removal(&name, folders.len()) {
+                        this.change_places(|all| all.retain(|section| section.name != name));
+                    }
+                });
+            }
+        }
+        self.menu_action(&menu, "Nueva sección…", |this| {
+            if let Some(name) = this.ask_section("Nueva sección", "") {
+                this.change_places(|all| {
+                    all.push(Section {
+                        name,
+                        folders: Vec::new(),
+                    });
+                });
+            }
+        });
+        menu.show_all();
+        menu.popup_at_pointer(None);
+    }
+
+    fn confirm_section_removal(&self, name: &str, pins: usize) -> bool {
+        let text = format!(
+            "¿Quitar la sección «{name}»?\nSe desanclará lo que tiene ({}). Las carpetas no se borran.",
+            count(pins, "carpeta")
+        );
+        let dialog = self.message_dialog(gtk::MessageType::Question, gtk::ButtonsType::None, &text);
+        dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
+        dialog.add_button("Quitar", gtk::ResponseType::Ok);
+        dialog.set_default_response(gtk::ResponseType::Cancel);
+        run_dialog(&dialog) == gtk::ResponseType::Ok
     }
 
     fn mark_place(&self) {
         let index = self
-            .place_locations
+            .place_rows
             .borrow()
             .iter()
-            .position(|place| *place == *self.location.borrow());
+            .position(|place| place.target.as_ref() == Some(&*self.location.borrow()));
         let row = index.and_then(|index| self.places.row_at_index(index as i32));
         self.places.select_row(row.as_ref());
     }
@@ -1994,18 +2184,23 @@ impl Explorer {
         }
         self.sizer.focus(None);
         self.set_details([Some(human_size(entry.size)), None, modified, Some(place)]);
-        let is_media = self.is_playable(entry);
+        let plays_here = self.plays_here(entry);
         self.preview_open
-            .set_label(if is_media { "Reproducir" } else { "Abrir" });
+            .set_label(if plays_here { "Reproducir" } else { "Abrir" });
         match image_at(path, PREVIEW_MAX) {
             Some(image) => self.preview_image.set_from_pixbuf(Some(&image)),
             None => self.preview_icon(fs::icon_name(entry)),
         }
-        self.preview_meta.set_visible(is_media);
+        self.preview_meta.set_visible(plays_here);
     }
 
     fn is_playable(&self, entry: &DirEntry) -> bool {
         !entry.is_dir && !self.in_trash() && fs::media_kind(&entry.path).is_some()
+    }
+
+    /// Se abre en el reproductor integrado, salvo que se eligiera otra app para el tipo.
+    fn plays_here(&self, entry: &DirEntry) -> bool {
+        self.is_playable(entry) && !settings::opens_outside(&fs::content_type(&entry.path))
     }
 
     // --- Abrir --------------------------------------------------------------
@@ -2028,13 +2223,33 @@ impl Explorer {
             self.navigate(Location::Folder(entry.path.clone()), None);
             return;
         }
-        if self.is_playable(entry) && player::play(&entry.path, self.hidden_button.is_active()) {
+        if self.plays_here(entry) && player::play(&entry.path, self.hidden_button.is_active()) {
             return;
         }
         let uri = fs::uri_of(&entry.path);
         if let Err(error) = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)
         {
             self.error(&format!("No se pudo abrir {}:\n{error}", entry.name));
+        }
+    }
+
+    fn open_terminal(self: &Rc<Self>) {
+        let selected = self.selected();
+        let [entry] = selected.as_slice() else { return };
+        let preferred = std::env::var_os("TERMINAL").filter(|name| !name.is_empty());
+        let Some(terminal) = preferred
+            .iter()
+            .map(OsString::as_os_str)
+            .chain(TERMINALS.map(OsStr::new))
+            .find_map(glib::find_program_in_path)
+        else {
+            self.error("No se encontró ninguna terminal instalada");
+            return;
+        };
+        let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::NONE);
+        launcher.set_cwd(&entry.path);
+        if let Err(error) = launcher.spawn(&[terminal.as_os_str()]) {
+            self.error(&format!("No se pudo abrir la terminal:\n{error}"));
         }
     }
 
@@ -2045,50 +2260,111 @@ impl Explorer {
             return;
         }
         let content = fs::content_type(&entry.path);
-        let apps = apps_for(&content);
-        if apps.is_empty() {
-            self.error(&format!("No hay aplicaciones conocidas para {content}"));
-            return;
+        let (apps, mut suggested) = apps_for(&content);
+        // `None` es el reproductor integrado.
+        let mut apps: Vec<Option<gio::AppInfo>> = apps.into_iter().map(Some).collect();
+        let playable = self.is_playable(entry);
+        if playable {
+            apps.insert(0, None);
+            suggested += 1;
         }
+        let current = if self.plays_here(entry) {
+            Some(0)
+        } else {
+            gio::AppInfo::default_for_type(&content, false).and_then(|default| {
+                apps.iter()
+                    .position(|app| app.as_ref().is_some_and(|app| app.equal(&default)))
+            })
+        };
+
         let dialog = self.form_dialog("Abrir con…", "Abrir");
-        dialog.set_default_size(420, 360);
+        dialog.set_default_size(420, 460);
         let area = dialog.content_area();
         area.set_border_width(12);
         area.set_spacing(8);
         let label = gtk::Label::new(Some(&format!("Abrir «{}» con:", entry.name)));
         label.set_xalign(0.0);
+        label.set_ellipsize(pango::EllipsizeMode::Middle);
         area.pack_start(&label, false, false, 0);
+        let search = gtk::SearchEntry::new();
+        search.set_placeholder_text(Some("Buscar un programa"));
+        search.set_activates_default(true);
+        area.pack_start(&search, false, false, 0);
 
-        let store = gtk::ListStore::new(&[glib::Type::STRING]);
+        let list = gtk::ListBox::new();
+        list.set_activate_on_single_click(false);
+        let mut names = Vec::new();
         for app in &apps {
-            store.insert_with_values(None, &[(0, &app_label(app))]);
+            let name = app
+                .as_ref()
+                .map_or_else(|| "Reproductor de AidyCExplorer".into(), app_label);
+            let image = match app.as_ref().and_then(|app| app.icon()) {
+                Some(icon) => gtk::Image::from_gicon(&icon, gtk::IconSize::LargeToolbar),
+                None if app.is_none() => gtk::Image::from_pixbuf(logo_pixbuf(LIST_ICON).as_ref()),
+                None => icon("application-x-executable", gtk::IconSize::LargeToolbar),
+            };
+            image.set_pixel_size(LIST_ICON);
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            content.pack_start(&image, false, false, 0);
+            content.pack_start(&left_label(&name, "app-name"), true, true, 0);
+            list.add(&content);
+            names.push(name.to_lowercase());
         }
-        let list = gtk::TreeView::with_model(&store);
-        list.set_headers_visible(false);
-        let column = gtk::TreeViewColumn::new();
-        let cell = gtk::CellRendererText::new();
-        cell.set_padding(8, 6);
-        gtk::prelude::TreeViewColumnExt::pack_start(&column, &cell, true);
-        gtk::prelude::TreeViewColumnExt::add_attribute(&column, &cell, "text", 0);
-        list.append_column(&column);
+        list.set_header_func(Some(Box::new(move |row, before| {
+            let group = |row: &gtk::ListBoxRow| (row.index() as usize) < suggested;
+            if before.is_some_and(|before| group(before) == group(row)) {
+                row.set_header(gtk::Widget::NONE);
+                return;
+            }
+            let title = if group(row) {
+                "RECOMENDADOS"
+            } else {
+                "TODOS LOS DEMÁS"
+            };
+            let header = left_label(title, "places-header");
+            header.show();
+            row.set_header(Some(&header));
+        })));
+        let matches = clone!(
+            #[weak]
+            search,
+            #[upgrade_or]
+            true,
+            move |row: &gtk::ListBoxRow| {
+                names[row.index() as usize].contains(search.text().trim().to_lowercase().as_str())
+            }
+        );
+        let matches = Rc::new(matches);
+        list.set_filter_func(Some(Box::new({
+            let matches = matches.clone();
+            move |row| matches(row)
+        })));
+        search.connect_changed(clone!(
+            #[weak]
+            list,
+            move |_| {
+                list.invalidate_filter();
+                let first = (0..)
+                    .map_while(|index| list.row_at_index(index))
+                    .find(|row| matches(row));
+                list.select_row(first.as_ref());
+            }
+        ));
         list.connect_row_activated(clone!(
             #[weak]
             dialog,
-            move |_, _, _| {
-                dialog.response(gtk::ResponseType::Ok);
-            }
+            move |_, _| dialog.response(gtk::ResponseType::Ok)
         ));
-        list.selection().select_path(&row_path(0));
-        let scroll = scrolled(&list, gtk::PolicyType::Automatic);
-        scroll.set_min_content_height(220);
+        list.select_row(list.row_at_index(current.unwrap_or(0) as i32).as_ref());
+        let scroll = scrolled(&list, gtk::PolicyType::Never);
         area.pack_start(&scroll, true, true, 0);
         let remember = gtk::CheckButton::with_label("Usar siempre para este tipo de archivo");
         area.pack_start(&remember, false, false, 0);
         dialog.show_all();
 
-        let (response, (chosen, use_default)) = run_form(&dialog, || {
+        let (response, (chosen, always)) = run_form(&dialog, || {
             (
-                list.selection().selected_rows().0.first().map(row_index),
+                list.selected_row().map(|row| row.index() as usize),
                 remember.is_active(),
             )
         });
@@ -2098,11 +2374,29 @@ impl Explorer {
         else {
             return;
         };
-        if use_default {
-            if let Err(error) = app.set_as_default_for_type(&content) {
-                self.error(&error.to_string());
+        if always {
+            let saved = match app {
+                Some(app) => app
+                    .set_as_default_for_type(&content)
+                    .map_err(|error| error.to_string()),
+                None => Ok(()),
             }
+            .and_then(|()| {
+                if playable {
+                    settings::set_opens_outside(&content, app.is_some())
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(error) = saved {
+                self.error(&error);
+            }
+            self.update_preview();
         }
+        let Some(app) = app else {
+            player::play(&entry.path, self.hidden_button.is_active());
+            return;
+        };
         if let Err(error) =
             app.launch_uris(&[&fs::uri_of(&entry.path)], gio::AppLaunchContext::NONE)
         {
@@ -2774,7 +3068,7 @@ impl Explorer {
         let mut groups: Vec<Vec<(&str, Action, &str, ModifierType)>> = Vec::new();
         if let Some(first) = rows.first() {
             let single = rows.len() == 1;
-            let open = if single && self.is_playable(first) {
+            let open = if single && self.plays_here(first) {
                 "Reproducir"
             } else {
                 "Abrir"
@@ -2783,6 +3077,9 @@ impl Explorer {
                 vec![(open, Self::open_selected, "Return", none)];
             if single && !first.is_dir {
                 group.push(("Abrir con…", Self::open_with_selected, "", none));
+            }
+            if single && first.is_dir && !trash {
+                group.push(("Abrir en terminal", Self::open_terminal, "", none));
             }
             groups.push(group);
         }
@@ -2837,9 +3134,7 @@ impl Explorer {
             }
         }
 
-        let menu = gtk::Menu::new();
-        menu.style_context().add_class("explorer-menu");
-        menu.set_attach_widget(Some(&self.window));
+        let menu = self.context_menu();
         for (index, group) in groups.into_iter().enumerate() {
             if index > 0 {
                 menu.append(&gtk::SeparatorMenuItem::new());
@@ -2863,9 +3158,21 @@ impl Explorer {
                 ));
                 menu.append(&item);
             }
+            if let (0, [entry], false) = (index, rows.as_slice(), trash) {
+                if entry.is_dir {
+                    menu.append(&self.pin_item("Anclar en", &entry.path));
+                }
+            }
         }
         menu.show_all();
         menu.popup_at_pointer(Some(event));
+    }
+
+    fn context_menu(&self) -> gtk::Menu {
+        let menu = gtk::Menu::new();
+        menu.style_context().add_class("explorer-menu");
+        menu.set_attach_widget(Some(&self.window));
+        menu
     }
 
     fn on_key(self: &Rc<Self>, event: &gdk::EventKey) -> Propagation {

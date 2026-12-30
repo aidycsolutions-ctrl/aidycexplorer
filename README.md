@@ -24,7 +24,12 @@ funciona en cualquier distribución y se distribuye por separado.
 - Reproductor integrado de audio y video: doble clic en el archivo. Sigue con los demás
   de la carpeta; `Espacio` pausa, `←`/`→` salta 5 s, `N`/`P` siguiente/anterior,
   `F` pantalla completa. Cerrar el explorador no corta la música.
-- Abrir con… para elegir la aplicación (y, si quieres, dejarla como predeterminada).
+- Abrir en terminal, con clic derecho sobre una carpeta (usa `$TERMINAL` o la primera que
+  encuentre instalada).
+- Abrir con… lista todos los programas instalados, con buscador. «Usar siempre» lo deja como
+  predeterminado para ese tipo, también en lugar del reproductor integrado.
+- Barra lateral a tu gusto: clic derecho en una carpeta → Anclar en. Clic derecho en la propia
+  barra para crear, renombrar o quitar secciones.
 - En AidyCOS, `Super+E` abre el explorador y las carpetas del sistema también lo usan.
 
 ```bash
