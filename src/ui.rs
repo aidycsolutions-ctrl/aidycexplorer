@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use gtk::gdk::{DragAction, ModifierType};
 use gtk::gdk_pixbuf::Pixbuf;
@@ -82,6 +83,9 @@ const SORT_NAMES: [(Sort, &str); 4] = [
     (Sort::Mtime, "mtime"),
 ];
 
+/// Pasado este tiempo, otra letra empieza un filtro nuevo.
+const TYPING_PAUSE: Duration = Duration::from_secs(1);
+
 const DEVICES: &str = "Dispositivos";
 
 /// Lo que hay detrás de cada fila de la barra lateral.
@@ -155,6 +159,10 @@ struct Explorer {
     /// Archivos copiados o cortados; verdadero si se cortaron.
     clipboard: RefCell<(Vec<PathBuf>, bool)>,
     pending_select: RefCell<Option<PathBuf>>,
+    /// Letras pulsadas sobre la lista: solo se ve lo que empieza por ellas.
+    prefix: RefCell<String>,
+    prefix_time: Cell<Instant>,
+    prefix_button: gtk::Button,
     press_path: RefCell<Option<gtk::TreePath>>,
     drop_dest: RefCell<Option<Location>>,
     /// La selección o los botones cambian por código, no por el usuario.
@@ -532,6 +540,9 @@ impl Explorer {
             sort_desc: Cell::new(false),
             clipboard: RefCell::default(),
             pending_select: RefCell::default(),
+            prefix: RefCell::default(),
+            prefix_time: Cell::new(Instant::now()),
+            prefix_button: gtk::Button::with_label(""),
             press_path: RefCell::default(),
             drop_dest: RefCell::default(),
             syncing: Cell::new(false),
@@ -1008,7 +1019,7 @@ impl Explorer {
         self.sizes_button.set_no_show_all(true);
     }
 
-    fn build_statusbar(&self) -> gtk::Box {
+    fn build_statusbar(self: &Rc<Self>) -> gtk::Box {
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         bar.style_context().add_class("explorer-statusbar");
         self.status.set_xalign(0.0);
@@ -1025,6 +1036,14 @@ impl Explorer {
         self.free_label.set_no_show_all(true);
         self.free_bar.set_no_show_all(true);
         bar.pack_start(&self.status, true, true, 0);
+        self.prefix_button
+            .set_tooltip_text(Some("Quitar el filtro (Esc)"));
+        self.prefix_button.set_focus_on_click(false);
+        self.prefix_button.set_no_show_all(true);
+        self.on_click(&self.prefix_button, |this| {
+            this.filter_prefix(String::new())
+        });
+        bar.pack_start(&self.prefix_button, false, false, 0);
         bar.pack_end(&self.free_bar, false, false, 0);
         bar.pack_end(&self.free_label, false, false, 0);
         bar
@@ -1206,6 +1225,7 @@ impl Explorer {
 
     fn show(self: &Rc<Self>, target: Location, select: Option<PathBuf>) {
         self.location.replace(target);
+        self.prefix.take();
         self.pending_select.replace(select);
         let mut actions = DragAction::COPY;
         if !self.in_trash() {
@@ -1690,6 +1710,20 @@ impl Explorer {
         if !query.is_empty() {
             entries.retain(|entry| entry.name.to_lowercase().contains(&query));
         }
+        let mut prefix = self.prefix.borrow().clone();
+        // Lo recién creado o renombrado tiene que verse.
+        if let Some(path) = self.pending_select.borrow().as_deref() {
+            if !fs::starts_with(&base_name(path), &prefix) {
+                prefix.clear();
+                self.prefix.take();
+            }
+        }
+        if !prefix.is_empty() {
+            entries.retain(|entry| fs::starts_with(&entry.name, &prefix));
+        }
+        self.prefix_button
+            .set_label(&format!("Empieza por «{prefix}»  ✕"));
+        self.prefix_button.set_visible(!prefix.is_empty());
         self.sort_entries(&mut entries);
         for entry in &entries {
             self.store.insert_with_values(
@@ -1807,7 +1841,15 @@ impl Explorer {
                 });
             return;
         }
-        let (icon_name, title, hint) = if !self.search.text().trim().is_empty() {
+        let prefix = self.prefix.borrow();
+        let no_match = format!("Nada empieza por «{prefix}»");
+        let (icon_name, title, hint) = if !prefix.is_empty() {
+            (
+                "system-search-symbolic",
+                no_match.as_str(),
+                "Pulsa Esc para volver a ver todo.",
+            )
+        } else if !self.search.text().trim().is_empty() {
             (
                 "system-search-symbolic",
                 "Sin resultados",
@@ -3175,6 +3217,49 @@ impl Explorer {
         menu
     }
 
+    fn filter_prefix(self: &Rc<Self>, prefix: String) {
+        let filtering = !prefix.is_empty();
+        self.prefix.replace(prefix);
+        self.prefix_time.set(Instant::now());
+        self.reload();
+        self.focus_view();
+        // Así Intro abre la primera coincidencia.
+        let first = self
+            .entries
+            .borrow()
+            .first()
+            .map(|entry| entry.path.clone());
+        if let Some(path) = first.filter(|_| filtering) {
+            self.select_paths(&[path]);
+        }
+    }
+
+    /// Una letra sobre la lista la filtra por cómo empiezan los nombres.
+    fn type_prefix(self: &Rc<Self>, event: &gdk::EventKey) -> Propagation {
+        let shortcuts = ModifierType::CONTROL_MASK
+            | ModifierType::MOD1_MASK
+            | ModifierType::MOD4_MASK
+            | ModifierType::SUPER_MASK;
+        let Some(char) = event
+            .keyval()
+            .to_unicode()
+            .filter(|char| !char.is_control())
+        else {
+            return Propagation::Proceed;
+        };
+        let mut prefix = self.prefix.borrow().clone();
+        if self.prefix_time.get().elapsed() >= TYPING_PAUSE {
+            prefix.clear();
+        }
+        // Un espacio suelto no filtra: pulsa el botón que tenga el foco.
+        if event.state().intersects(shortcuts) || (prefix.is_empty() && char.is_whitespace()) {
+            return Propagation::Proceed;
+        }
+        prefix.push(char);
+        self.filter_prefix(prefix);
+        Propagation::Stop
+    }
+
     fn on_key(self: &Rc<Self>, event: &gdk::EventKey) -> Propagation {
         let key = event.keyval().name().unwrap_or_default().to_lowercase();
         let state = event.state();
@@ -3194,10 +3279,17 @@ impl Explorer {
             }
             return Propagation::Stop;
         }
+        let filtering = !self.prefix.borrow().is_empty();
         match key.as_str() {
             "left" if alt => self.back(),
             "right" if alt => self.forward(),
             "up" if alt => self.up(),
+            "escape" if filtering => self.filter_prefix(String::new()),
+            "backspace" if filtering => {
+                let mut prefix = self.prefix.borrow().clone();
+                prefix.pop();
+                self.filter_prefix(prefix);
+            }
             "backspace" | "back" => self.up(),
             "1" if ctrl => self.set_view_mode(ViewMode::List),
             "2" if ctrl => self.set_view_mode(ViewMode::Icons),
@@ -3218,7 +3310,7 @@ impl Explorer {
             "return" | "kp_enter" => self.open_selected(),
             "delete" | "kp_delete" if shift || self.in_trash() => self.delete_selected(),
             "delete" | "kp_delete" => self.trash_selected(),
-            _ => return Propagation::Proceed,
+            _ => return self.type_prefix(event),
         }
         Propagation::Stop
     }

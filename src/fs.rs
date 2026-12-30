@@ -227,6 +227,20 @@ fn entry_for(path: PathBuf, origin: Option<PathBuf>) -> DirEntry {
     }
 }
 
+/// Sin mayúsculas ni acentos, pero con la ñ aparte de la n.
+fn fold(text: &str) -> String {
+    let split = glib::normalize(glib::casefold(text), glib::NormalizeMode::Default);
+    let kept: String = split
+        .chars()
+        .filter(|char| *char == '\u{303}' || !('\u{300}'..='\u{36f}').contains(char))
+        .collect();
+    glib::normalize(kept, glib::NormalizeMode::DefaultCompose).into()
+}
+
+pub fn starts_with(name: &str, prefix: &str) -> bool {
+    fold(name).starts_with(&fold(prefix))
+}
+
 fn is_hidden(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
 }
@@ -922,6 +936,15 @@ mod tests {
             0
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn starts_with_ignores_case_and_accents_but_not_enye() {
+        assert!(starts_with("Álbum", "a"));
+        assert!(starts_with("factura.pdf", "FAC"));
+        assert!(starts_with("Ñandú", "ñ"));
+        assert!(!starts_with("Ñandú", "n"));
+        assert!(!starts_with("mi factura.pdf", "f"));
     }
 
     #[test]

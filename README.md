@@ -10,6 +10,8 @@ funciona en cualquier distribución y se distribuye por separado.
   para escribir una ruta.
 - Vista de lista (nombre, tamaño, tipo, fecha) o iconos grandes (`Ctrl+1` / `Ctrl+2`);
   clic en una cabecera para ordenar.
+- Pulsa una letra y solo se ve lo que empieza por ella; escribe varias seguidas para afinar
+  («fac»). `Intro` abre la primera, `Retroceso` borra una letra y `Esc` vuelve a mostrar todo.
 - Panel de detalles a la derecha con previsualización de imágenes, datos del archivo y
   botones Abrir / Abrir con… (`F9` lo muestra u oculta).
 - Icono propio para cada carpeta: clic derecho → Propiedades → Cambiar icono. Sirve un icono

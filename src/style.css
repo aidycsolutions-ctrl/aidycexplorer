@@ -207,6 +207,8 @@
     border-top: 1px solid @ax_border;
     padding: 5px 12px;
 }
+/* Sin altura propia, para que la barra no crezca cuando aparece. */
+.aidycexplorer .explorer-statusbar button { padding: 0 8px; margin: -3px 0; min-height: 0; }
 .explorer-statusbar label { color: @ax_muted; font-size: 0.9em; }
 .explorer-statusbar label.explorer-free { color: @ax_muted; }
 .aidycexplorer levelbar trough {
