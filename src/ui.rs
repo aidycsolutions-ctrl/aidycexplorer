@@ -28,8 +28,11 @@ const COL_MTIME: u32 = 3;
 const COL_KIND: u32 = 4;
 const COL_PIXBUF: u32 = 5;
 
+const LIST_ICON: i32 = 24;
 const ICON_VIEW_SIZE: i32 = 64;
 const THUMB_SIZE: i32 = 80;
+/// Separación mínima entre columnas de iconos.
+const ICON_GAP: i32 = 6;
 const PREVIEW_MAX: i32 = 232;
 const PREVIEW_ICON: i32 = 96;
 const NARROW: i32 = 900;
@@ -55,6 +58,20 @@ enum Sort {
     Size,
     Kind,
     Mtime,
+}
+
+/// Cómo se escribe cada orden en las preferencias.
+const SORT_NAMES: [(Sort, &str); 4] = [
+    (Sort::Name, "name"),
+    (Sort::Size, "size"),
+    (Sort::Kind, "kind"),
+    (Sort::Mtime, "mtime"),
+];
+
+const SETTINGS: &str = "explorer";
+
+fn settings_file() -> PathBuf {
+    glib::user_config_dir().join("aidycexplorer/settings.ini")
 }
 
 #[derive(Default)]
@@ -126,6 +143,8 @@ struct Explorer {
     details_wanted: Cell<bool>,
     details_forced: Cell<bool>,
     layout_width: Cell<i32>,
+    /// Lo último escrito en las preferencias, para no repetirlo.
+    saved: RefCell<String>,
     icons: RefCell<HashMap<(String, i32), Option<Pixbuf>>>,
 }
 
@@ -134,10 +153,14 @@ pub fn run(argument: Option<&OsStr>) {
     if let Some(icon) = logo_pixbuf(256) {
         gtk::Window::set_default_icon(&icon);
     }
-    let (location, select) = fs::resolve_start(argument);
     let explorer = Explorer::new();
+    let last = explorer.restore_settings();
+    let (location, select) = fs::resolve_start(argument.or(last.as_deref().map(OsStr::new)));
     explorer.navigate(location, select);
     explorer.window.show_all();
+    explorer
+        .preview_box
+        .set_visible(explorer.details_wanted.get());
     explorer.window.connect_destroy(clone!(
         #[weak]
         explorer,
@@ -242,6 +265,35 @@ fn scrolled(child: &impl IsA<gtk::Widget>, horizontal: gtk::PolicyType) -> gtk::
     scroll
 }
 
+/// Reparte entre las columnas el hueco que GTK dejaría vacío a la derecha.
+fn fill_width(view: &gtk::IconView) {
+    view.set_column_spacing(ICON_GAP);
+    view.connect_size_allocate(|view, area| {
+        let Some(cell) = view.cell_rect(&row_path(0), None::<&gtk::CellRenderer>) else {
+            return;
+        };
+        let gap = column_gap(area.width() - 2 * IconViewExt::margin(view), cell.width());
+        if gap != view.column_spacing() {
+            // Dentro del reparto GTK ignoraría el cambio; con esta prioridad va antes de pintar.
+            let view = view.downgrade();
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                if let Some(view) = view.upgrade() {
+                    view.set_column_spacing(gap);
+                }
+                glib::ControlFlow::Break
+            });
+        }
+    });
+}
+
+fn column_gap(width: i32, cell: i32) -> i32 {
+    let columns = (width + ICON_GAP) / (cell + ICON_GAP).max(1);
+    if columns < 2 {
+        return ICON_GAP;
+    }
+    (width - columns * cell) / (columns - 1)
+}
+
 fn accept_files(widget: &impl IsA<gtk::Widget>, defaults: gtk::DestDefaults) {
     widget.drag_dest_set(defaults, &[], DragAction::COPY | DragAction::MOVE);
     widget.drag_dest_add_uri_targets();
@@ -267,6 +319,37 @@ fn image_at(path: &Path, size: i32) -> Option<Pixbuf> {
         return None;
     }
     Pixbuf::from_file_at_scale(path, size, size, true).ok()
+}
+
+/// El icono propio de una carpeta, o el normal si no tiene o ya no se puede mostrar.
+fn folder_icon_or_default(custom: Option<&str>) -> &str {
+    let usable = |icon: &&str| {
+        if icon.starts_with('/') {
+            fs::is_image(Path::new(icon)) && Path::new(icon).is_file()
+        } else {
+            gtk::IconTheme::default().is_some_and(|theme| theme.has_icon(icon))
+        }
+    };
+    custom.filter(usable).unwrap_or("folder")
+}
+
+fn icon_of(entry: &DirEntry) -> &str {
+    if entry.is_dir {
+        folder_icon_or_default(entry.icon.as_deref())
+    } else {
+        fs::icon_name(entry)
+    }
+}
+
+/// Para la lista: las imágenes van ya reducidas, porque GTK las releería al pintar.
+fn list_icon(icon: &str) -> gio::Icon {
+    if icon.starts_with('/') {
+        if let Some(image) = image_at(Path::new(icon), LIST_ICON) {
+            return image.upcast();
+        }
+        return gio::ThemedIcon::new("folder").upcast();
+    }
+    gio::ThemedIcon::new(icon).upcast()
 }
 
 /// Muestra el diálogo, espera la respuesta y lo cierra.
@@ -334,7 +417,14 @@ impl Explorer {
         window.style_context().add_class("aidycexplorer");
 
         let text = glib::Type::STRING;
-        let store = gtk::ListStore::new(&[text, text, text, text, text, Pixbuf::static_type()]);
+        let store = gtk::ListStore::new(&[
+            gio::Icon::static_type(),
+            text,
+            text,
+            text,
+            text,
+            Pixbuf::static_type(),
+        ]);
         let list_view = gtk::TreeView::with_model(&store);
         list_view.set_enable_search(false);
         list_view.selection().set_mode(gtk::SelectionMode::Multiple);
@@ -345,9 +435,9 @@ impl Explorer {
         icon_view.set_text_column(COL_NAME as i32);
         icon_view.set_item_width(104);
         icon_view.set_item_padding(8);
-        icon_view.set_column_spacing(6);
         icon_view.set_row_spacing(6);
         IconViewExt::set_margin(&icon_view, 14);
+        fill_width(&icon_view);
         icon_view.set_selection_mode(gtk::SelectionMode::Multiple);
 
         let preview_rows = ["Tamaño", "Contenido", "Modificado", "Ubicación"].map(|key| {
@@ -429,6 +519,7 @@ impl Explorer {
             details_wanted: Cell::new(true),
             details_forced: Cell::new(false),
             layout_width: Cell::new(0),
+            saved: RefCell::default(),
             icons: RefCell::default(),
         });
         EXPLORER.set(Rc::downgrade(&explorer));
@@ -436,8 +527,64 @@ impl Explorer {
         explorer.connect_views();
         explorer.connect_drops();
         explorer.refresh_places();
-        explorer.set_view_mode(ViewMode::List);
         explorer
+    }
+
+    // --- Preferencias que se recuerdan --------------------------------------
+
+    /// Deja la ventana como estaba la última vez y devuelve la última carpeta.
+    fn restore_settings(&self) -> Option<String> {
+        let keys = glib::KeyFile::new();
+        // La primera vez no hay archivo: valen los valores de siempre.
+        let _ = keys.load_from_file(settings_file(), glib::KeyFileFlags::NONE);
+        let read = |key, default| keys.boolean(SETTINGS, key).unwrap_or(default);
+        if read("icons", false) {
+            self.view_mode.set(ViewMode::Icons);
+        }
+        self.details_wanted.set(read("details", true));
+        self.sort_desc.set(read("descending", false));
+        let sort = keys.string(SETTINGS, "sort").unwrap_or_default();
+        if let Some((sort, _)) = SORT_NAMES.iter().find(|(_, name)| sort == *name) {
+            self.sort.set(*sort);
+        }
+        self.sync(|| {
+            let icons = self.view_mode.get() == ViewMode::Icons;
+            self.list_mode_button.set_active(!icons);
+            self.icons_mode_button.set_active(icons);
+            self.details_button.set_active(self.details_wanted.get());
+            self.hidden_button.set_active(read("hidden", false));
+        });
+        self.focus_view();
+        keys.string(SETTINGS, "folder").ok().map(Into::into)
+    }
+
+    /// Se guarda en cada cambio, para que un apagón o un cierre brusco no pierda nada.
+    fn save_settings(&self) {
+        let keys = glib::KeyFile::new();
+        let folder = match self.location() {
+            Location::Trash => "trash://".into(),
+            Location::Folder(path) => fs::uri_of(&path),
+        };
+        keys.set_string(SETTINGS, "folder", &folder);
+        keys.set_boolean(SETTINGS, "hidden", self.hidden_button.is_active());
+        keys.set_boolean(SETTINGS, "details", self.details_wanted.get());
+        keys.set_boolean(SETTINGS, "icons", self.view_mode.get() == ViewMode::Icons);
+        if let Some((_, name)) = SORT_NAMES.iter().find(|(sort, _)| *sort == self.sort.get()) {
+            keys.set_string(SETTINGS, "sort", name);
+        }
+        keys.set_boolean(SETTINGS, "descending", self.sort_desc.get());
+        let text = String::from(keys.to_data());
+        if self.saved.replace(text.clone()) == text {
+            return;
+        }
+        let file = settings_file();
+        let folder = file.parent().unwrap_or(Path::new("/"));
+        let written = std::fs::create_dir_all(folder)
+            .map_err(|error| error.to_string())
+            .and_then(|()| keys.save_to_file(&file).map_err(|error| error.to_string()));
+        if let Err(error) = written {
+            eprintln!("No se pudieron guardar las preferencias: {error}");
+        }
     }
 
     // --- Construcción de la interfaz ----------------------------------------
@@ -463,7 +610,7 @@ impl Explorer {
                 gtk::prelude::TreeViewColumnExt::add_attribute(
                     &column,
                     &icon,
-                    "icon-name",
+                    "gicon",
                     COL_ICON as i32,
                 );
             } else {
@@ -649,6 +796,7 @@ impl Explorer {
             // Pedido a mano en una ventana angosta: se respeta hasta que vuelva a ensancharse.
             this.details_forced.set(wanted && this.is_narrow());
             this.preview_box.set_visible(wanted);
+            this.save_settings();
         });
         bar.pack_start(&self.details_button, false, false, 0);
         bar
@@ -1357,7 +1505,7 @@ impl Explorer {
             self.store.insert_with_values(
                 None,
                 &[
-                    (COL_ICON, &fs::icon_name(entry)),
+                    (COL_ICON, &list_icon(icon_of(entry))),
                     (COL_NAME, &entry.name),
                     (COL_SIZE, &self.size_text(entry)),
                     (COL_MTIME, &fs::friendly_mtime(entry.mtime)),
@@ -1374,6 +1522,7 @@ impl Explorer {
         self.update_status();
         self.update_preview();
         self.mark_place();
+        self.save_settings();
     }
 
     fn sort_entries(&self, entries: &mut [DirEntry]) {
@@ -1427,9 +1576,18 @@ impl Explorer {
                 } else {
                     image_at(&entry.path, THUMB_SIZE)
                 };
-                let image = image.or_else(|| self.theme_icon(fs::icon_name(entry), ICON_VIEW_SIZE));
+                let image = image.or_else(|| self.load_icon(icon_of(entry), ICON_VIEW_SIZE));
                 self.store.set(&row, &[(COL_PIXBUF, &image)]);
             }
+        }
+    }
+
+    /// La imagen de un icono, sea del tema o un archivo.
+    fn load_icon(&self, icon: &str, size: i32) -> Option<Pixbuf> {
+        if icon.starts_with('/') {
+            image_at(Path::new(icon), size)
+        } else {
+            self.theme_icon(icon, size)
         }
     }
 
@@ -1503,6 +1661,7 @@ impl Explorer {
             self.select_paths(&selected);
         }
         self.focus_view();
+        self.save_settings();
     }
 
     fn focus_view(&self) {
@@ -1729,7 +1888,7 @@ impl Explorer {
     }
 
     fn preview_icon(&self, name: &str) {
-        match self.theme_icon(name, PREVIEW_ICON) {
+        match self.load_icon(name, PREVIEW_ICON) {
             Some(image) => self.preview_image.set_from_pixbuf(Some(&image)),
             None => self
                 .preview_image
@@ -1762,7 +1921,7 @@ impl Explorer {
             return;
         }
         let folder = self.folder();
-        self.preview_icon("folder");
+        self.preview_icon(folder_icon_or_default(fs::folder_icon(&folder).as_deref()));
         self.preview_kind.set_text("CARPETA ACTUAL");
         self.preview_title.set_text(&base_name(&folder));
         let modified = folder
@@ -1819,7 +1978,7 @@ impl Explorer {
         };
         let modified = Some(fs::friendly_mtime(entry.mtime));
         if entry.is_dir {
-            self.preview_icon("folder");
+            self.preview_icon(icon_of(entry));
             self.preview_open.set_label("Abrir carpeta");
             let size = match self.sizer.get(path) {
                 Some(result) => Some(fs::describe_folder_size(&result)),
@@ -2162,7 +2321,124 @@ impl Explorer {
             entry.name,
             entry.path.display()
         );
-        run_dialog(&self.message_dialog(gtk::MessageType::Info, gtk::ButtonsType::Close, &text));
+        let dialog = self.message_dialog(gtk::MessageType::Info, gtk::ButtonsType::None, &text);
+        if entry.is_dir && !self.in_trash() {
+            dialog.add_button("Cambiar icono…", gtk::ResponseType::Apply);
+        }
+        dialog.add_button("Cerrar", gtk::ResponseType::Close);
+        dialog.set_default_response(gtk::ResponseType::Close);
+        if run_dialog(&dialog) == gtk::ResponseType::Apply {
+            self.change_folder_icon(entry);
+        }
+    }
+
+    // --- Icono de una carpeta -----------------------------------------------
+
+    fn change_folder_icon(self: &Rc<Self>, entry: &DirEntry) {
+        const IMAGE: gtk::ResponseType = gtk::ResponseType::Other(1);
+        const RESET: gtk::ResponseType = gtk::ResponseType::Other(2);
+        // Solo carpetas que el tema tenga en grande: las demás se verían diminutas.
+        let mut icons: Vec<(String, Pixbuf)> = gtk::IconTheme::default()
+            .map_or_else(Vec::new, |theme| theme.list_icons(Some("Places")))
+            .into_iter()
+            .filter(|name| name.starts_with("folder") && !name.ends_with("-symbolic"))
+            .filter_map(|name| Some((name.to_string(), self.theme_icon(&name, ICON_VIEW_SIZE)?)))
+            .filter(|(_, image)| image.width() >= ICON_VIEW_SIZE / 2)
+            .collect();
+        icons.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let dialog = self.form_dialog("Icono de la carpeta", "Aceptar");
+        dialog.set_default_size(620, 460);
+        let mut extra = vec![dialog.add_button("Elegir una imagen…", IMAGE)];
+        if entry.icon.is_some() {
+            extra.push(dialog.add_button("Quitar icono", RESET));
+        }
+        for button in extra {
+            if let Some(buttons) = button.parent().and_downcast::<gtk::ButtonBox>() {
+                buttons.set_child_secondary(&button, true);
+            }
+        }
+        let area = dialog.content_area();
+        area.set_border_width(12);
+        area.set_spacing(8);
+        let label = gtk::Label::new(Some(&format!("Icono para «{}»:", entry.name)));
+        label.set_xalign(0.0);
+        area.pack_start(&label, false, false, 0);
+
+        let store = gtk::ListStore::new(&[Pixbuf::static_type(), glib::Type::STRING]);
+        for (name, image) in &icons {
+            let label = name.trim_start_matches("folder").trim_matches(['-', '_']);
+            let label = if label.is_empty() { "normal" } else { label };
+            store.insert_with_values(None, &[(0, image), (1, &label)]);
+        }
+        let grid = gtk::IconView::with_model(&store);
+        grid.set_pixbuf_column(0);
+        grid.set_text_column(1);
+        grid.set_item_width(84);
+        fill_width(&grid);
+        grid.set_selection_mode(gtk::SelectionMode::Browse);
+        grid.connect_item_activated(clone!(
+            #[weak]
+            dialog,
+            move |_, _| dialog.response(gtk::ResponseType::Ok)
+        ));
+        let current = entry.icon.as_deref().unwrap_or("folder");
+        if let Some(index) = icons.iter().position(|(name, _)| name == current) {
+            grid.select_path(&row_path(index));
+            grid.scroll_to_path(&row_path(index), true, 0.5, 0.0);
+        }
+        area.pack_start(&scrolled(&grid, gtk::PolicyType::Never), true, true, 0);
+        dialog.show_all();
+
+        let (response, chosen) = run_form(&dialog, || grid.selected_items().first().map(row_index));
+        let icon = match response {
+            gtk::ResponseType::Ok => match chosen {
+                Some(index) => Some(icons[index].0.clone()).filter(|name| name != "folder"),
+                None => return,
+            },
+            IMAGE => match self.choose_image() {
+                Some(path) => Some(path),
+                None => return,
+            },
+            RESET => None,
+            _ => return,
+        };
+        self.finish_naming(
+            fs::set_folder_icon(&entry.path, icon.as_deref()).map(|()| entry.path.clone()),
+        );
+    }
+
+    fn choose_image(&self) -> Option<String> {
+        let dialog = gtk::FileChooserDialog::with_buttons(
+            Some("Elegir una imagen"),
+            Some(&self.window),
+            gtk::FileChooserAction::Open,
+            &[
+                ("Cancelar", gtk::ResponseType::Cancel),
+                ("Elegir", gtk::ResponseType::Ok),
+            ],
+        );
+        style_dialog(&dialog);
+        dialog.set_current_folder(
+            glib::user_special_dir(glib::UserDirectory::Pictures).unwrap_or_else(glib::home_dir),
+        );
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Imágenes"));
+        filter.add_pixbuf_formats();
+        dialog.add_filter(filter);
+        let (response, path) = run_form(&dialog, || dialog.filename());
+        let path = path.filter(|_| response == gtk::ResponseType::Ok)?;
+        if image_at(&path, LIST_ICON).is_none() {
+            self.error("Esa imagen no se puede usar como icono");
+            return None;
+        }
+        match path.to_str() {
+            Some(path) => Some(path.into()),
+            None => {
+                self.error("El nombre de esa imagen no es válido");
+                None
+            }
+        }
     }
 
     // --- Arrastrar y soltar -------------------------------------------------
@@ -2701,5 +2977,24 @@ impl Explorer {
 
     fn error(&self, text: &str) {
         run_dialog(&self.message_dialog(gtk::MessageType::Error, gtk::ButtonsType::Close, text));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_columns_fill_the_width() {
+        for width in 0..2000 {
+            let gap = column_gap(width, 160);
+            let columns = (width + gap) / (160 + gap);
+            assert!(gap >= ICON_GAP);
+            // Con dos columnas o más solo queda el resto de la división.
+            if width >= 2 * 160 + ICON_GAP {
+                let left = width - columns * 160 - (columns - 1) * gap;
+                assert!((0..columns).contains(&left), "{width}: sobran {left}");
+            }
+        }
     }
 }

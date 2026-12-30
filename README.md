@@ -12,6 +12,10 @@ funciona en cualquier distribución y se distribuye por separado.
   clic en una cabecera para ordenar.
 - Panel de detalles a la derecha con previsualización de imágenes, datos del archivo y
   botones Abrir / Abrir con… (`F9` lo muestra u oculta).
+- Icono propio para cada carpeta: clic derecho → Propiedades → Cambiar icono. Sirve un icono
+  del tema o una imagen; se guarda en `.directory`, el mismo formato que usa Dolphin.
+- Recuerda la última carpeta, la vista, el orden, los ocultos y el panel de detalles
+  (en `~/.config/aidycexplorer/settings.ini`).
 - Espacio libre del disco en la barra de estado y tamaño total de lo seleccionado.
 - Tamaño de carpetas: al seleccionar una carpeta se calcula en segundo plano (la ventana
   no se congela); «Ver cuánto pesan las carpetas» llena la columna Tamaño de todas para

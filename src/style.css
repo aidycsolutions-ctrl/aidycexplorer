@@ -255,6 +255,13 @@
 .aidycexplorer.explorer-dialog treeview.view { background-color: @ax_field; padding: 6px 8px; }
 .aidycexplorer.explorer-dialog scrolledwindow { border: 1px solid @ax_border; border-radius: 8px; }
 
+/* Diálogo para elegir un archivo */
+.aidycexplorer placessidebar, .aidycexplorer placessidebar list { background-color: @ax_surface; }
+.aidycexplorer placessidebar row:hover { background-color: @ax_hover; }
+.aidycexplorer placessidebar row:selected { background-color: @ax_select; }
+.aidycexplorer placessidebar image { color: @ax_muted; }
+.aidycexplorer filechooser #pathbarbox { background-color: @ax_surface; }
+
 /* Menú contextual */
 menu.explorer-menu, .explorer-menu menu {
     background-color: @ax_surface;

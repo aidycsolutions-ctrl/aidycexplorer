@@ -26,6 +26,8 @@ pub struct DirEntry {
     pub mtime: i64,
     /// De dónde vino, si está en la papelera.
     pub origin: Option<PathBuf>,
+    /// Icono propio de la carpeta: un nombre del tema o la ruta de una imagen.
+    pub icon: Option<String>,
 }
 
 fn fail<T>(message: impl Into<String>) -> io::Result<T> {
@@ -213,9 +215,11 @@ fn entry_for(path: PathBuf, origin: Option<PathBuf>) -> DirEntry {
         .file_name()
         .unwrap_or_default();
     let info = fs::metadata(&path).ok();
+    let is_dir = info.as_ref().is_some_and(|info| info.is_dir());
     DirEntry {
         name: name.to_string_lossy().into_owned(),
-        is_dir: info.as_ref().is_some_and(|info| info.is_dir()),
+        is_dir,
+        icon: if is_dir { folder_icon(&path) } else { None },
         size: info.as_ref().map_or(0, |info| info.len()),
         mtime: info.as_ref().map_or(0, |info| info.mtime()),
         path,
@@ -348,6 +352,51 @@ pub fn describe_folder_size(result: &FolderSize) -> String {
         "{} · {files} archivo{plural}{partial}",
         human_size(result.size)
     )
+}
+
+// --- Icono propio de una carpeta --------------------------------------------
+
+// Se guarda en «.directory» dentro de la carpeta, como hace Dolphin: así viaja con
+// ella y los dos programas muestran lo mismo.
+const FOLDER_FILE: &str = ".directory";
+const FOLDER_GROUP: &str = "Desktop Entry";
+
+pub fn folder_icon(folder: &Path) -> Option<String> {
+    let file = folder.join(FOLDER_FILE);
+    if !file.is_file() {
+        return None;
+    }
+    let keys = glib::KeyFile::new();
+    keys.load_from_file(file, glib::KeyFileFlags::NONE).ok()?;
+    keys.string(FOLDER_GROUP, "Icon").ok().map(Into::into)
+}
+
+/// Cambia el icono, o lo quita con `None`; el resto del archivo se conserva.
+pub fn set_folder_icon(folder: &Path, icon: Option<&str>) -> io::Result<()> {
+    let file = folder.join(FOLDER_FILE);
+    let keys = glib::KeyFile::new();
+    if present(&file) {
+        let flags = glib::KeyFileFlags::KEEP_COMMENTS | glib::KeyFileFlags::KEEP_TRANSLATIONS;
+        keys.load_from_file(&file, flags)
+            .map_err(io::Error::other)?;
+    }
+    if let Some(icon) = icon {
+        keys.set_string(FOLDER_GROUP, "Icon", icon);
+    } else {
+        // Falla si no tenía icono, que es justo lo que se busca.
+        let _ = keys.remove_key(FOLDER_GROUP, "Icon");
+        if keys.keys(FOLDER_GROUP).is_ok_and(|keys| keys.is_empty()) {
+            let _ = keys.remove_group(FOLDER_GROUP);
+        }
+    }
+    let text = keys.to_data();
+    if !text.trim().is_empty() {
+        fs::write(file, text.as_str())
+    } else if present(&file) {
+        fs::remove_file(file)
+    } else {
+        Ok(())
+    }
 }
 
 // --- Copiar, mover, renombrar, borrar ---------------------------------------
@@ -792,6 +841,42 @@ mod tests {
         assert!(rename_entry(&dest.join("src"), "src (copia)").is_err());
         assert!(rename_entry(&dest.join("src"), "../fuera").is_err());
         assert!(drop_sources(vec![dest.join("src")], &dest).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn folder_icon_keeps_the_rest_of_the_file() {
+        let dir = scratch("icon");
+        let file = dir.join(".directory");
+        set_folder_icon(&dir, None).unwrap();
+        assert!(!file.exists());
+
+        set_folder_icon(&dir, Some("/fotos/mi icono.png")).unwrap();
+        assert_eq!(folder_icon(&dir).as_deref(), Some("/fotos/mi icono.png"));
+        set_folder_icon(&dir, None).unwrap();
+        assert!(!file.exists());
+
+        fs::write(
+            &file,
+            "[Desktop Entry]\nIcon=a\nType=Directory\n\n[Dolphin]\nViewMode=1\n",
+        )
+        .unwrap();
+        set_folder_icon(&dir, Some("folder-red")).unwrap();
+        assert_eq!(folder_icon(&dir).as_deref(), Some("folder-red"));
+        set_folder_icon(&dir, None).unwrap();
+        assert_eq!(folder_icon(&dir), None);
+        let rest = fs::read_to_string(&file).unwrap();
+        assert!(
+            rest.contains("Type=Directory") && rest.contains("ViewMode=1"),
+            "{rest}"
+        );
+
+        fs::write(&file, "esto no es un .directory").unwrap();
+        assert!(set_folder_icon(&dir, Some("folder-red")).is_err());
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "esto no es un .directory"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
