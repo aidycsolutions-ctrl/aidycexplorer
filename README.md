@@ -59,7 +59,7 @@ Deja en `dist/`:
 - `aidycexplorer_<versión>_all.deb` para Debian, Ubuntu, Linux Mint y derivadas:
 
   ```bash
-  sudo apt install ./aidycexplorer_1.1.0_all.deb
+  sudo apt install ./aidycexplorer_1.2.0_all.deb
   ```
 
   Instala también GTK, PyGObject y (recomendado) GStreamer para el reproductor.
@@ -68,8 +68,8 @@ Deja en `dist/`:
 - `aidycexplorer-<versión>.tar.gz` para cualquier Linux (Fedora, Arch, openSUSE…):
 
   ```bash
-  tar xf aidycexplorer-1.1.0.tar.gz
-  cd aidycexplorer-1.1.0
+  tar xf aidycexplorer-1.2.0.tar.gz
+  cd aidycexplorer-1.2.0
   ./install.sh            # solo tu usuario, en ~/.local (sin sudo)
   ./install.sh --system   # todos los usuarios, en /opt/aidyc (pide sudo)
   ./install.sh --default  # además, que abra las carpetas por defecto
@@ -82,5 +82,20 @@ Deja en `dist/`:
 Requisitos: Python 3.9 o superior, PyGObject y GTK 3. El reproductor integrado usa
 GStreamer; sin él, los audios y videos se abren con la aplicación del sistema.
 Para extraer usa `bsdtar` (paquete `libarchive-tools`) y, si hay contraseña, `7z` (paquete `7zip`).
+
+## Desarrollo
+
+Este repositorio es la única copia del código. AidyCOS no lo lleva dentro: al instalar
+o actualizar el perfil descarga `main` de aquí, como hace con la barra Jugoo.
+
+```bash
+python3 -m aidycexplorer              # probarlo desde esta carpeta, sin instalar
+python3 -m unittest discover -s tests # pruebas
+./install.sh --system --no-deps       # ponerlo en /opt/aidyc/aidycexplorer de este PC
+./publicar.sh                         # subir main y crear la release de la versión actual
+```
+
+Para probar en AidyCOS una copia local antes de subirla:
+`AIDYCOS_AIDYCEXPLORER_SOURCE=~/ruta/aidycexplorer scripts/install-debian-profile.sh` desde AidyCOS.
 
 Licencia MIT (ver `LICENSE`).
