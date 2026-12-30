@@ -103,9 +103,13 @@ además `gtksink` (`gst-plugin-gtk` en Arch, `gstreamer1.0-gtk3` en Debian).
 
 ### Desarrollo
 
+Este repositorio es la única copia del código. AidyCOS no lo lleva dentro: al instalar o
+actualizar el perfil descarga `main` de aquí, como hace con la barra Jugoo.
+
 ```bash
 cargo run -- ~/Descargas
 cargo test
+./publicar.sh   # subir main y crear la release de la versión actual
 ```
 
 Para compilar hacen falta las cabeceras de GTK 3 y GStreamer (`libgtk-3-dev` y
