@@ -1,0 +1,278 @@
+/* Paleta: fondo azul petróleo muy oscuro con el cian de la marca como acento.
+   Los pares texto/fondo superan 7:1 de contraste (4.5:1 en lo secundario). */
+@define-color ax_bg #0F171C;
+@define-color ax_surface #152129;
+@define-color ax_raised #1D2C36;
+@define-color ax_hover #263A47;
+@define-color ax_pressed #0C1418;
+@define-color ax_border #263744;
+@define-color ax_field #0B1216;
+@define-color ax_ink #E8F2F6;
+@define-color ax_muted #9DB0B9;
+@define-color ax_faint #5E727C;
+@define-color ax_cyan #19D3F5;
+@define-color ax_cyan_hover #55E0F8;
+@define-color ax_cyan_ink #03222B;
+@define-color ax_select #0F4C5C;
+@define-color ax_select_focus #11627A;
+@define-color ax_danger #D64545;
+@define-color ax_danger_hover #E25B5B;
+
+.aidycexplorer { background-color: @ax_bg; color: @ax_ink; }
+.aidycexplorer label { color: @ax_ink; }
+.aidycexplorer .titlebar, .aidycexplorer headerbar {
+    background: @ax_surface;
+    color: @ax_ink;
+    border-bottom: 1px solid @ax_border;
+    box-shadow: none;
+}
+
+/* Barra superior */
+.explorer-toolbar {
+    background: @ax_surface;
+    border-bottom: 1px solid @ax_border;
+    padding: 8px 10px;
+}
+.aidycexplorer button {
+    background-image: none;
+    background-color: @ax_raised;
+    color: @ax_ink;
+    border: 1px solid @ax_border;
+    border-radius: 8px;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+    min-height: 30px;
+    min-width: 30px;
+    padding: 0 7px;
+    transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+.aidycexplorer button label, .aidycexplorer button image { color: inherit; }
+.aidycexplorer button:hover { background-color: @ax_hover; border-color: #35505F; }
+.aidycexplorer button:active { background-color: @ax_pressed; }
+.aidycexplorer button:disabled {
+    background-color: @ax_surface;
+    color: @ax_faint;
+    border-color: @ax_border;
+}
+.aidycexplorer button:checked {
+    background-color: @ax_cyan;
+    border-color: @ax_cyan;
+    color: @ax_cyan_ink;
+}
+.aidycexplorer button:checked:hover { background-color: @ax_cyan_hover; border-color: @ax_cyan_hover; }
+.aidycexplorer button:focus { border-color: @ax_cyan; }
+.aidycexplorer .linked > button { border-radius: 0; border-right-width: 0; }
+.aidycexplorer .linked > button:first-child { border-radius: 8px 0 0 8px; }
+.aidycexplorer .linked > button:last-child { border-radius: 0 8px 8px 0; border-right-width: 1px; }
+
+.aidycexplorer button.suggested-action {
+    background-color: @ax_cyan;
+    border-color: @ax_cyan;
+    color: @ax_cyan_ink;
+    font-weight: bold;
+}
+.aidycexplorer button.suggested-action:hover { background-color: @ax_cyan_hover; border-color: @ax_cyan_hover; }
+.aidycexplorer button.destructive-action {
+    background-color: @ax_danger;
+    border-color: @ax_danger;
+    color: #FFFFFF;
+    font-weight: bold;
+}
+.aidycexplorer button.destructive-action:hover { background-color: @ax_danger_hover; border-color: @ax_danger_hover; }
+
+.aidycexplorer entry {
+    background-image: none;
+    background-color: @ax_field;
+    color: @ax_ink;
+    border: 1px solid @ax_border;
+    border-radius: 8px;
+    box-shadow: none;
+    min-height: 30px;
+    padding: 0 10px;
+    caret-color: @ax_cyan;
+}
+.aidycexplorer entry image { color: @ax_muted; }
+.aidycexplorer entry:focus { border-color: @ax_cyan; box-shadow: inset 0 0 0 1px @ax_cyan; }
+.aidycexplorer entry selection { background-color: @ax_select_focus; color: #FFFFFF; }
+
+/* Barra de ruta con migas */
+.explorer-pathbar {
+    background-color: @ax_field;
+    border: 1px solid @ax_border;
+    border-radius: 8px;
+    padding: 0 2px;
+}
+.explorer-pathbar button.crumb {
+    background-color: transparent;
+    border-color: transparent;
+    color: @ax_muted;
+    min-height: 26px;
+    margin: 2px 0;
+    padding: 0 8px;
+    border-radius: 6px;
+}
+.explorer-pathbar button.crumb:hover { background-color: @ax_hover; color: @ax_ink; }
+.explorer-pathbar button.crumb.current { color: @ax_ink; font-weight: bold; }
+.explorer-pathbar label.crumb-sep { color: @ax_faint; }
+.explorer-pathbar button.crumb-edit {
+    background-color: transparent;
+    border-color: transparent;
+    color: @ax_faint;
+    min-height: 26px;
+    margin: 2px 0;
+}
+.explorer-pathbar button.crumb-edit:hover { background-color: @ax_hover; color: @ax_ink; }
+
+/* Barra lateral */
+.explorer-sidebar, .explorer-sidebar list { background-color: @ax_surface; }
+.explorer-sidebar { border-right: 1px solid @ax_border; }
+.explorer-sidebar list { padding: 4px 0 10px; }
+.explorer-sidebar row {
+    margin: 1px 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    color: @ax_ink;
+    outline: none;
+}
+.explorer-sidebar row image { color: @ax_muted; }
+.explorer-sidebar row:hover { background-color: @ax_hover; }
+.explorer-sidebar row:selected { background-color: @ax_select; }
+.explorer-sidebar row:selected image { color: @ax_cyan; }
+.explorer-sidebar row:selected label { color: #FFFFFF; font-weight: bold; }
+.explorer-sidebar row:drop(active) { box-shadow: inset 0 0 0 2px @ax_cyan; }
+.explorer-sidebar .places-header {
+    color: @ax_muted;
+    font-size: 0.8em;
+    font-weight: bold;
+    letter-spacing: 1px;
+    padding: 14px 18px 6px;
+}
+
+/* Lista e iconos */
+.aidycexplorer treeview.view, .aidycexplorer iconview.view {
+    background-color: @ax_bg;
+    color: @ax_ink;
+}
+.aidycexplorer treeview.view:selected,
+.aidycexplorer iconview.view:selected {
+    background-color: @ax_select;
+    color: #FFFFFF;
+}
+.aidycexplorer treeview.view:selected:focus,
+.aidycexplorer iconview.view:selected:focus { background-color: @ax_select_focus; }
+.aidycexplorer iconview.view:selected { border-radius: 10px; }
+.aidycexplorer treeview.view.dnd { border: 2px solid @ax_cyan; }
+.aidycexplorer treeview header button {
+    background-color: @ax_bg;
+    color: @ax_muted;
+    border: none;
+    border-bottom: 1px solid @ax_border;
+    border-radius: 0;
+    min-height: 0;
+    padding: 6px 10px;
+    font-weight: bold;
+}
+.aidycexplorer treeview header button:hover { background-color: @ax_surface; color: @ax_ink; }
+.aidycexplorer treeview header button:not(:last-child) { border-right: 1px solid @ax_border; }
+
+/* Estado vacío */
+.explorer-empty { background-color: @ax_bg; }
+.explorer-empty image { color: @ax_faint; }
+.explorer-empty .empty-title { font-size: 1.25em; font-weight: bold; }
+.explorer-empty .empty-hint { color: @ax_muted; }
+
+/* Panel de detalles */
+.explorer-preview {
+    background-color: @ax_surface;
+    border-left: 1px solid @ax_border;
+    padding: 16px;
+}
+.explorer-preview-frame {
+    background-color: @ax_bg;
+    border: 1px solid @ax_border;
+    border-radius: 12px;
+    padding: 12px;
+}
+.explorer-preview-title { font-size: 1.15em; font-weight: bold; }
+.aidycexplorer label.explorer-preview-kind { color: @ax_cyan; font-weight: bold; font-size: 0.9em; }
+.aidycexplorer label.explorer-preview-meta { color: @ax_muted; }
+.explorer-preview .meta-key { color: @ax_muted; font-size: 0.9em; }
+.explorer-preview .meta-value { color: @ax_ink; font-size: 0.9em; }
+
+/* Barra de estado */
+.explorer-statusbar {
+    background-color: @ax_surface;
+    border-top: 1px solid @ax_border;
+    padding: 5px 12px;
+}
+.explorer-statusbar label { color: @ax_muted; font-size: 0.9em; }
+.explorer-statusbar label.explorer-free { color: @ax_muted; }
+.aidycexplorer levelbar trough {
+    background-color: @ax_field;
+    border: 1px solid @ax_border;
+    border-radius: 4px;
+    min-height: 6px;
+    padding: 0;
+}
+.aidycexplorer levelbar block.filled { background-color: @ax_cyan; border: none; border-radius: 3px; }
+.aidycexplorer levelbar block.filled.full { background-color: @ax_danger; }
+.aidycexplorer levelbar block.empty { background-color: transparent; border: none; }
+
+/* Separadores, barras de desplazamiento y deslizadores */
+.aidycexplorer paned > separator { background-color: @ax_border; background-image: none; }
+.aidycexplorer scrollbar { background-color: transparent; border: none; }
+.aidycexplorer scrollbar slider {
+    background-color: #3A4E5A;
+    border: 2px solid transparent;
+    border-radius: 8px;
+    min-width: 6px;
+    min-height: 6px;
+}
+.aidycexplorer scrollbar slider:hover { background-color: #50697A; }
+.aidycexplorer scale trough { background-color: @ax_raised; border: none; border-radius: 4px; min-height: 6px; }
+.aidycexplorer scale highlight { background-color: @ax_cyan; border: none; border-radius: 4px; }
+.aidycexplorer scale slider {
+    background-image: none;
+    background-color: @ax_ink;
+    border: 2px solid @ax_cyan;
+    border-radius: 50%;
+    min-width: 14px;
+    min-height: 14px;
+    box-shadow: none;
+}
+
+/* Diálogos */
+.aidycexplorer.explorer-dialog box.dialog-vbox { padding: 4px; }
+.aidycexplorer checkbutton check {
+    background-image: none;
+    background-color: @ax_field;
+    border: 1px solid #3A4E5A;
+    border-radius: 4px;
+    color: @ax_cyan_ink;
+}
+.aidycexplorer checkbutton check:checked { background-color: @ax_cyan; border-color: @ax_cyan; }
+.aidycexplorer.explorer-dialog treeview.view { background-color: @ax_field; padding: 6px 8px; }
+.aidycexplorer.explorer-dialog scrolledwindow { border: 1px solid @ax_border; border-radius: 8px; }
+
+/* Menú contextual */
+menu.explorer-menu, .explorer-menu menu {
+    background-color: @ax_surface;
+    border: 1px solid @ax_border;
+    padding: 6px;
+}
+menu.explorer-menu menuitem {
+    color: @ax_ink;
+    padding: 6px 14px;
+    min-height: 20px;
+    border-radius: 6px;
+}
+menu.explorer-menu menuitem label { color: @ax_ink; }
+menu.explorer-menu menuitem accelerator { color: @ax_muted; }
+menu.explorer-menu menuitem:hover { background-color: @ax_select; }
+menu.explorer-menu menuitem:hover label { color: #FFFFFF; }
+menu.explorer-menu menuitem.danger label { color: #FF8A8A; }
+menu.explorer-menu menuitem.danger:hover { background-color: @ax_danger; }
+menu.explorer-menu menuitem.danger:hover label { color: #FFFFFF; }
+menu.explorer-menu menuitem:disabled label { color: @ax_faint; }
+menu.explorer-menu separator { background-color: @ax_border; margin: 4px 6px; min-height: 1px; }

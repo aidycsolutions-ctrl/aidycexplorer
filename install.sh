@@ -9,7 +9,7 @@
 #   --user        instala solo para tu usuario en ~/.local (por defecto, sin sudo)
 #   --system      instala para todos en /opt/aidyc/aidycexplorer + /usr/local/bin (pide sudo)
 #   --default     además, usa AidyCExplorer para abrir carpetas (solo tu usuario)
-#   --no-deps     no intenta instalar GTK, PyGObject ni GStreamer
+#   --no-deps     no intenta instalar GTK ni GStreamer (ni lo necesario para compilar)
 #   --ref REF     rama o tag a descargar cuando no hay copia local (por defecto: main)
 set -euo pipefail
 
@@ -40,14 +40,14 @@ SRC=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
-if [[ -z "$SRC" || ! -f "$SRC/aidycexplorer/__main__.py" ]]; then
+if [[ -z "$SRC" || ! ( -f "$SRC/Cargo.toml" || -f "$SRC/aidycexplorer" ) ]]; then
   command -v curl >/dev/null 2>&1 || { echo "Falta curl para descargar AidyCExplorer." >&2; exit 1; }
   TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP"' EXIT
   say "Descargando AidyCExplorer ($REF)…"
   curl -fsSL "https://github.com/${REPO}/archive/${REF}.tar.gz" | tar -xz -C "$TMP"
   SRC="$(find "$TMP" -mindepth 1 -maxdepth 1 -type d | head -n1)"
-  [[ -f "$SRC/aidycexplorer/__main__.py" ]] || { echo "La descarga no contiene AidyCExplorer." >&2; exit 1; }
+  [[ -f "$SRC/Cargo.toml" ]] || { echo "La descarga no contiene AidyCExplorer." >&2; exit 1; }
 fi
 
 SUDO=""
@@ -55,33 +55,58 @@ if [[ "$(id -u)" != 0 ]]; then
   SUDO="sudo"
 fi
 
+# El .tar.gz trae el programa ya compilado; desde el código fuente hay que compilarlo.
+BUILD=1
+[[ -f "$SRC/aidycexplorer" ]] && BUILD=0
+
 # --- Dependencias ----------------------------------------------------------
 install_deps() {
+  local build=()
   if command -v apt-get >/dev/null 2>&1; then
     say "Instalando dependencias (apt)…"
     $SUDO apt-get update -qq || true
-    $SUDO apt-get install -y python3 python3-gi gir1.2-gtk-3.0 \
-      gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gstreamer1.0-gtk3 gstreamer1.0-plugins-good || true
+    [[ "$BUILD" == 1 ]] && build=(build-essential pkg-config libgtk-3-dev libgstreamer1.0-dev)
+    $SUDO apt-get install -y libgtk-3-0 libgstreamer1.0-0 gstreamer1.0-plugins-base \
+      gstreamer1.0-gtk3 gstreamer1.0-plugins-good "${build[@]}" || true
   elif command -v dnf >/dev/null 2>&1; then
     say "Instalando dependencias (dnf)…"
-    $SUDO dnf install -y python3 python3-gobject gtk3 gstreamer1-plugins-good gstreamer1-plugins-good-gtk || true
+    [[ "$BUILD" == 1 ]] && build=(gcc pkgconf-pkg-config gtk3-devel gstreamer1-devel)
+    $SUDO dnf install -y gtk3 gstreamer1-plugins-base gstreamer1-plugins-good \
+      gstreamer1-plugins-good-gtk "${build[@]}" || true
   elif command -v pacman >/dev/null 2>&1; then
     say "Instalando dependencias (pacman)…"
-    $SUDO pacman -S --needed --noconfirm python python-gobject gtk3 gst-plugins-good gst-plugin-gtk || true
+    [[ "$BUILD" == 1 ]] && build=(base-devel)
+    $SUDO pacman -S --needed --noconfirm gtk3 gst-plugins-base gst-plugins-good gst-plugin-gtk "${build[@]}" || true
   elif command -v zypper >/dev/null 2>&1; then
     say "Instalando dependencias (zypper)…"
-    $SUDO zypper --non-interactive install python3 python3-gobject python3-gobject-Gdk typelib-1_0-Gtk-3_0 \
-      gstreamer-plugins-good gstreamer-plugins-good-gtk || true
+    [[ "$BUILD" == 1 ]] && build=(gcc pkgconf-pkg-config gtk3-devel gstreamer-devel)
+    $SUDO zypper --non-interactive install libgtk-3-0 gstreamer-plugins-base \
+      gstreamer-plugins-good gstreamer-plugins-good-gtk "${build[@]}" || true
   else
-    warn "Gestor de paquetes no reconocido. Instala a mano: python3, PyGObject y GTK 3 (y GStreamer para el reproductor)."
+    warn "Gestor de paquetes no reconocido. Instala a mano GTK 3 y GStreamer."
   fi
 }
 
 if [[ "$DEPS" == 1 ]]; then
   install_deps
 fi
-python3 -c 'import gi; gi.require_version("Gtk","3.0"); from gi.repository import Gtk' 2>/dev/null \
-  || warn "Falta GTK 3 / PyGObject: AidyCExplorer no abrirá hasta instalarlo."
+
+if [[ "$BUILD" == 1 ]]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "Falta Rust 1.92 o superior para compilar AidyCExplorer. Instálalo desde https://rustup.rs" >&2
+    echo "o usa un paquete ya compilado: https://github.com/${REPO}/releases" >&2
+    exit 1
+  fi
+  say "Compilando AidyCExplorer (unos minutos la primera vez)…"
+  cargo build --release --locked --manifest-path "$SRC/Cargo.toml" --target-dir "$SRC/target"
+  BINARY="$SRC/target/release/aidycexplorer"
+else
+  BINARY="$SRC/aidycexplorer"
+fi
+"$BINARY" --version >/dev/null || {
+  echo "El programa no arranca aquí: faltan GTK 3 o GStreamer, o se compiló en un sistema más nuevo." >&2
+  exit 1
+}
 
 # --- Instalación -------------------------------------------------------------
 if [[ "$SYSTEM" == 1 ]]; then
@@ -97,23 +122,12 @@ else
 fi
 
 say "Instalando en $APP_DIR"
-$RUN rm -rf "${APP_DIR:?}/aidycexplorer"
-$RUN install -d -m 0755 "$APP_DIR/aidycexplorer" "$BIN_DIR" "$SHARE/applications" "$SHARE/pixmaps"
-$RUN install -m 0644 "$SRC"/aidycexplorer/*.py "$APP_DIR/aidycexplorer/"
-$RUN install -m 0644 "$SRC/aidycexplorer.png" "$APP_DIR/aidycexplorer.png"
+$RUN rm -rf "${APP_DIR:?}/aidycexplorer" # la versión 1.x, en Python
+$RUN install -d -m 0755 "$APP_DIR" "$BIN_DIR" "$SHARE/applications" "$SHARE/pixmaps"
+$RUN install -m 0755 "$BINARY" "$BIN_DIR/aidycexplorer"
 $RUN install -m 0644 "$SRC/aidycexplorer.png" "$SHARE/pixmaps/aidycexplorer.png"
 $RUN install -m 0644 "$SRC/README.md" "$APP_DIR/README.md"
 $RUN install -m 0755 "$SRC/uninstall.sh" "$APP_DIR/uninstall.sh"
-
-TMP_WRAPPER="$(mktemp)"
-cat >"$TMP_WRAPPER" <<EOF
-#!/bin/sh
-set -eu
-export PYTHONPATH=${APP_DIR}\${PYTHONPATH:+:\$PYTHONPATH}
-exec python3 -m aidycexplorer "\$@"
-EOF
-$RUN install -m 0755 "$TMP_WRAPPER" "$BIN_DIR/aidycexplorer"
-rm -f "$TMP_WRAPPER"
 
 # Exec con ruta completa: el menú lo encuentra aunque ~/.local/bin no esté en el PATH.
 TMP_DESKTOP="$(mktemp)"
@@ -133,14 +147,7 @@ $RUN update-desktop-database "$SHARE/applications" >/dev/null 2>&1 || true
 
 if [[ "$MAKE_DEFAULT" == 1 ]]; then
   say "AidyCExplorer abrirá las carpetas de tu usuario"
-  PYTHONPATH="$SRC" python3 - "${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list" <<'PY'
-import sys
-from pathlib import Path
-
-from aidycexplorer.mime import set_directory_handler
-
-set_directory_handler(Path(sys.argv[1]))
-PY
+  "$BINARY" --set-default
 fi
 
 say "AidyCExplorer instalado."

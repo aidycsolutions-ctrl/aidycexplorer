@@ -1,6 +1,6 @@
 # AidyCExplorer
 
-Explorador de archivos ligero y moderno para Linux (GTK 3). Nació en AidyCOS, pero
+Explorador de archivos ligero y moderno para Linux, escrito en Rust con GTK 3. Nació en AidyCOS, pero
 funciona en cualquier distribución y se distribuye por separado.
 
 - Lugares habituales (inicio, escritorio, documentos, descargas) y discos montados.
@@ -40,9 +40,14 @@ Añade opciones así: `… | bash -s -- --system --default`. En Debian/Ubuntu ta
 descargar el `.deb` de la página de
 [Releases](https://github.com/aidycsolutions-ctrl/aidycexplorer/releases).
 
+Ese comando compila el programa, así que necesita [Rust](https://rustup.rs) 1.92 o superior.
+Con un paquete ya compilado no hace falta.
+
 ### Construir los paquetes
 
-Construye los paquetes desde esta carpeta (necesita `dpkg-deb`; `fakeroot` es opcional):
+Construye los paquetes desde esta carpeta (necesita Rust y `dpkg-deb`; `fakeroot` es opcional).
+El resultado solo funciona en sistemas con una glibc igual o más nueva que la del equipo donde
+se construye: hazlo en la distribución más antigua que quieras cubrir.
 
 ```bash
 ./build-dist.sh
@@ -50,20 +55,20 @@ Construye los paquetes desde esta carpeta (necesita `dpkg-deb`; `fakeroot` es op
 
 Deja en `dist/`:
 
-- `aidycexplorer_<versión>_all.deb` para Debian, Ubuntu, Linux Mint y derivadas:
+- `aidycexplorer_<versión>_amd64.deb` para Debian, Ubuntu, Linux Mint y derivadas:
 
   ```bash
-  sudo apt install ./aidycexplorer_1.1.0_all.deb
+  sudo apt install ./aidycexplorer_2.0.0_amd64.deb
   ```
 
-  Instala también GTK, PyGObject y (recomendado) GStreamer para el reproductor.
+  Instala también GTK, GStreamer y (recomendado) sus complementos para el reproductor.
   Se quita con `sudo apt remove aidycexplorer`.
 
-- `aidycexplorer-<versión>.tar.gz` para cualquier Linux (Fedora, Arch, openSUSE…):
+- `aidycexplorer-<versión>-x86_64.tar.gz` para cualquier Linux (Fedora, Arch, openSUSE…):
 
   ```bash
-  tar xf aidycexplorer-1.1.0.tar.gz
-  cd aidycexplorer-1.1.0
+  tar xf aidycexplorer-2.0.0-x86_64.tar.gz
+  cd aidycexplorer-2.0.0-x86_64
   ./install.sh            # solo tu usuario, en ~/.local (sin sudo)
   ./install.sh --system   # todos los usuarios, en /opt/aidyc (pide sudo)
   ./install.sh --default  # además, que abra las carpetas por defecto
@@ -73,7 +78,18 @@ Deja en `dist/`:
   El instalador deja una copia en `~/.local/share/aidycexplorer/uninstall.sh`
   (o en `/opt/aidyc/aidycexplorer/` con `--system`).
 
-Requisitos: Python 3.9 o superior, PyGObject y GTK 3. El reproductor integrado usa
-GStreamer; sin él, los audios y videos se abren con la aplicación del sistema.
+Requisitos: GTK 3 y GStreamer. Sin el complemento `playbin` (gst-plugins-base) los audios y
+videos se abren con la aplicación del sistema; para ver video dentro del reproductor hace falta
+además `gtksink` (`gst-plugin-gtk` en Arch, `gstreamer1.0-gtk3` en Debian).
+
+### Desarrollo
+
+```bash
+cargo run -- ~/Descargas
+cargo test
+```
+
+Para compilar hacen falta las cabeceras de GTK 3 y GStreamer (`libgtk-3-dev` y
+`libgstreamer1.0-dev` en Debian). `make-icons.py` solo se usa para regenerar los iconos.
 
 Licencia MIT (ver `LICENSE`).
