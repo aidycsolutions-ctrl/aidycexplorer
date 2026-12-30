@@ -24,6 +24,7 @@ use crate::fs::{self, count, human_size, DirEntry, Location};
 use crate::player;
 use crate::settings::{self, Section};
 use crate::sizes::FolderSizer;
+use crate::wallpaper;
 
 const MUTED: &str = "#9DB0B9"; // ax_muted de style.css
 
@@ -2781,6 +2782,34 @@ impl Explorer {
         }
     }
 
+    fn set_wallpaper(self: &Rc<Self>) {
+        let selected = self.selected();
+        let [entry] = selected.as_slice() else { return };
+        let path = entry.path.clone();
+        self.status.set_text("Cambiando el fondo de pantalla…");
+        glib::spawn_future_local(clone!(
+            #[weak(rename_to = this)]
+            self,
+            async move {
+                let result = gio::spawn_blocking(move || wallpaper::set(&path)).await;
+                match result.unwrap_or_else(|_| Err("Error inesperado".into())) {
+                    Ok(wallpaper::Lasts::Always) => {
+                        this.status.set_text("Fondo de pantalla cambiado");
+                    }
+                    Ok(wallpaper::Lasts::Session) => this
+                        .status
+                        .set_text("Fondo de pantalla cambiado hasta que cierres la sesión"),
+                    Err(error) => {
+                        this.update_status();
+                        this.error(&format!(
+                            "No se pudo cambiar el fondo de pantalla:\n{error}"
+                        ));
+                    }
+                }
+            }
+        ));
+    }
+
     fn open_with_selected(self: &Rc<Self>) {
         let selected = self.selected();
         let [entry] = selected.as_slice() else { return };
@@ -3640,6 +3669,14 @@ impl Explorer {
                 group.push(("Abrir en terminal", Self::open_terminal, "", none));
             }
             groups.push(group);
+            if single && !first.is_dir && !trash && fs::is_wallpaper(&first.path) {
+                groups.push(vec![(
+                    "Poner como fondo de pantalla",
+                    Self::set_wallpaper,
+                    "",
+                    none,
+                )]);
+            }
         }
         if !rows.is_empty() && rows.iter().all(|row| self.is_archive(row)) {
             groups.push(vec![
