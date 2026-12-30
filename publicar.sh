@@ -5,8 +5,9 @@
 #   ./publicar.sh                # pruebas, push de main y release de la versión actual
 #   ./publicar.sh --sin-release  # solo pruebas y push
 #
-# Para una versión nueva, sube __version__ en aidycexplorer/__init__.py y haz
-# commit antes. AidyCOS instala lo que haya en main de este repositorio.
+# Para una versión nueva, sube version en Cargo.toml y haz
+# commit antes. El .deb y el .tar.gz solo sirven en sistemas con una glibc igual o
+# más nueva que la de este equipo (ver build-dist.sh). AidyCOS instala lo que haya en main de este repositorio.
 set -euo pipefail
 
 REPO="aidycsolutions-ctrl/aidycexplorer"
@@ -16,7 +17,7 @@ RELEASE=1
 for arg in "$@"; do
   case "$arg" in
     --sin-release) RELEASE=0 ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
     *) echo "Opción desconocida: $arg" >&2; exit 2 ;;
   esac
 done
@@ -31,11 +32,11 @@ if [[ "$(git rev-parse --abbrev-ref HEAD)" != main ]]; then
   exit 1
 fi
 
-VERSION="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' aidycexplorer/__init__.py)"
-[[ -n "$VERSION" ]] || { echo "No encontré __version__." >&2; exit 1; }
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+[[ -n "$VERSION" ]] || { echo "No encontré la versión en Cargo.toml." >&2; exit 1; }
 
 echo "==> Pruebas…"
-python3 -m unittest discover -s tests -q
+cargo test --locked --quiet
 
 echo "==> Subiendo main a github.com/$REPO (AidyCExplorer $VERSION)…"
 git push origin main
@@ -47,7 +48,7 @@ fi
 
 if gh release view "v${VERSION}" --repo "$REPO" >/dev/null 2>&1; then
   echo "La release v${VERSION} ya existe: código subido, release sin cambios."
-  echo "Para una release nueva, sube __version__ en aidycexplorer/__init__.py."
+  echo "Para una release nueva, sube version en Cargo.toml."
   exit 0
 fi
 
@@ -55,18 +56,20 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 git archive HEAD | tar -x -C "$WORK"
 bash "$WORK/build-dist.sh" >/dev/null
+DEB="$(ls "$WORK"/dist/*.deb)"
+TARBALL="$(ls "$WORK"/dist/*.tar.gz)"
 
 NOTES="$(git log -1 --format=%B HEAD | sed '/^Co-Authored-By:/d')
 
-**Instalar o actualizar (cualquier Linux):**
+**Instalar o actualizar (cualquier Linux; compila el programa, necesita Rust 1.92 o superior):**
 \`\`\`bash
 curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | bash
 \`\`\`
-**Debian / Ubuntu:** descarga \`aidycexplorer_${VERSION}_all.deb\` y ejecuta \`sudo apt install ./aidycexplorer_${VERSION}_all.deb\`.
-**Otro Linux sin internet en el equipo:** descarga \`aidycexplorer-${VERSION}.tar.gz\`, descomprímelo y ejecuta \`./install.sh\`."
+**Debian / Ubuntu:** descarga \`$(basename "$DEB")\` y ejecuta \`sudo apt install ./$(basename "$DEB")\`.
+**Otro Linux sin internet en el equipo:** descarga \`$(basename "$TARBALL")\`, descomprímelo y ejecuta \`./install.sh\`."
 
 echo "==> Creando release v${VERSION}…"
 gh release create "v${VERSION}" --repo "$REPO" --target main \
   --title "AidyCExplorer ${VERSION}" --notes "$NOTES" \
-  "$WORK/dist/aidycexplorer_${VERSION}_all.deb" \
-  "$WORK/dist/aidycexplorer-${VERSION}.tar.gz"
+  "$DEB" \
+  "$TARBALL"

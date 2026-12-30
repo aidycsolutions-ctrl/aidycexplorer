@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Construye los paquetes para distribuir AidyCExplorer fuera de AidyCOS:
 #
-#   dist/aidycexplorer_<versión>_all.deb   Debian, Ubuntu, Mint… (sudo apt install ./archivo.deb)
-#   dist/aidycexplorer-<versión>.tar.gz    cualquier Linux (descomprimir y ./install.sh)
+#   dist/aidycexplorer_<versión>_<arq>.deb      Debian, Ubuntu, Mint… (sudo apt install ./archivo.deb)
+#   dist/aidycexplorer-<versión>-<arq>.tar.gz   cualquier Linux (descomprimir y ./install.sh)
+#
+# El programa solo funciona en sistemas con una glibc igual o más nueva que la de este
+# equipo: para repartirlo, constrúyelo en la distribución más antigua que quieras cubrir.
 #
 # Uso: ./build-dist.sh [--deb-only | --tar-only]
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-VERSION="$(python3 -c "import re,sys; print(re.search(r'__version__ = \"([^\"]+)\"', open(sys.argv[1]).read()).group(1))" "$ROOT/aidycexplorer/__init__.py")"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n1)"
+BINARY="$ROOT/target/release/aidycexplorer"
 OUT="$ROOT/dist"
 BUILD_DEB=1
 BUILD_TAR=1
@@ -15,25 +19,27 @@ case "${1:-}" in
   --deb-only) BUILD_TAR=0 ;;
   --tar-only) BUILD_DEB=0 ;;
   "") ;;
-  -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
   *) echo "Opción desconocida: $1" >&2; exit 2 ;;
 esac
 mkdir -p "$OUT"
 
-# Archivos del programa (sin cachés ni la imagen fuente de los iconos).
+cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" --target-dir "$ROOT/target"
+
 APP_FILES=(aidycexplorer.desktop aidycexplorer.png LICENSE README.md install.sh uninstall.sh)
 
 build_deb() {
   command -v dpkg-deb >/dev/null || { echo "Falta dpkg-deb (paquete dpkg)." >&2; exit 1; }
-  local stage
+  local stage arch glibc
+  arch="$(dpkg --print-architecture)"
+  glibc="$(grep -aoE 'GLIBC_[0-9.]+' "$BINARY" | sort -uV | tail -n1 | cut -d_ -f2)"
   stage="$(mktemp -d)"
   trap 'rm -rf "$stage"' RETURN
   chmod 0755 "$stage"
 
-  install -d "$stage/DEBIAN" "$stage/opt/aidyc/aidycexplorer/aidycexplorer" "$stage/usr/bin" \
+  install -d "$stage/DEBIAN" "$stage/usr/bin" \
     "$stage/usr/share/applications" "$stage/usr/share/pixmaps" "$stage/usr/share/doc/aidycexplorer"
-  install -m 0644 "$ROOT"/aidycexplorer/*.py "$stage/opt/aidyc/aidycexplorer/aidycexplorer/"
-  install -m 0644 "$ROOT/aidycexplorer.png" "$stage/opt/aidyc/aidycexplorer/aidycexplorer.png"
+  install -m 0755 "$BINARY" "$stage/usr/bin/aidycexplorer"
   install -m 0644 "$ROOT/aidycexplorer.png" "$stage/usr/share/pixmaps/aidycexplorer.png"
   install -m 0644 "$ROOT/aidycexplorer.desktop" "$stage/usr/share/applications/aidycexplorer.desktop"
   install -m 0644 "$ROOT/README.md" "$stage/usr/share/doc/aidycexplorer/README.md"
@@ -45,13 +51,6 @@ build_deb() {
     install -D -m 0644 "$ROOT/icons/aidycexplorer-${size}.png" \
       "$stage/usr/share/icons/hicolor/${size}x${size}/apps/aidycexplorer.png"
   done
-  cat >"$stage/usr/bin/aidycexplorer" <<'EOF'
-#!/bin/sh
-set -eu
-export PYTHONPATH=/opt/aidyc/aidycexplorer${PYTHONPATH:+:$PYTHONPATH}
-exec python3 -m aidycexplorer "$@"
-EOF
-  chmod 0755 "$stage/usr/bin/aidycexplorer"
 
   local installed_kb
   installed_kb="$(du -sk "$stage" | cut -f1)"
@@ -60,10 +59,10 @@ Package: aidycexplorer
 Version: ${VERSION}
 Section: utils
 Priority: optional
-Architecture: all
+Architecture: ${arch}
 Installed-Size: ${installed_kb}
-Depends: python3 (>= 3.9), python3-gi, gir1.2-gtk-3.0
-Recommends: gir1.2-gstreamer-1.0, gir1.2-gst-plugins-base-1.0, gstreamer1.0-gtk3, gstreamer1.0-plugins-good, libarchive-tools, 7zip | p7zip-full, adwaita-icon-theme
+Depends: libc6 (>= ${glibc}), libgtk-3-0t64 | libgtk-3-0, libgstreamer1.0-0t64 | libgstreamer1.0-0
+Recommends: gstreamer1.0-plugins-base, gstreamer1.0-gtk3, gstreamer1.0-plugins-good, libarchive-tools, 7zip | p7zip-full, gvfs, udisks2, adwaita-icon-theme
 Suggests: gstreamer1.0-libav
 Maintainer: AidyC Solutions <noreply@github.com>
 Description: Explorador de archivos ligero y moderno (GTK 3)
@@ -82,7 +81,7 @@ EOF
   cp "$stage/DEBIAN/postinst" "$stage/DEBIAN/postrm"
   chmod 0755 "$stage/DEBIAN/postinst" "$stage/DEBIAN/postrm"
 
-  local deb="$OUT/aidycexplorer_${VERSION}_all.deb"
+  local deb="$OUT/aidycexplorer_${VERSION}_${arch}.deb"
   if command -v fakeroot >/dev/null; then
     fakeroot dpkg-deb --build "$stage" "$deb" >/dev/null
   else
@@ -92,11 +91,11 @@ EOF
 }
 
 build_tar() {
-  local stage name="aidycexplorer-${VERSION}"
+  local stage name="aidycexplorer-${VERSION}-$(uname -m)"
   stage="$(mktemp -d)"
   trap 'rm -rf "$stage"' RETURN
-  install -d "$stage/$name/aidycexplorer" "$stage/$name/icons"
-  install -m 0644 "$ROOT"/aidycexplorer/*.py "$stage/$name/aidycexplorer/"
+  install -d "$stage/$name/icons"
+  install -m 0755 "$BINARY" "$stage/$name/aidycexplorer"
   for file in "${APP_FILES[@]}"; do
     install -m 0644 "$ROOT/$file" "$stage/$name/$file"
   done

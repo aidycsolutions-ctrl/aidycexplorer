@@ -1,10 +1,11 @@
 # AidyCExplorer
 
-Explorador de archivos ligero y moderno para Linux (GTK 3). Nació en AidyCOS, pero
+Explorador de archivos ligero y moderno para Linux, escrito en Rust con GTK 3. Nació en AidyCOS, pero
 funciona en cualquier distribución y se distribuye por separado.
 
 - Lugares habituales (inicio, escritorio, documentos, descargas) y discos montados.
 - Copiar, cortar, pegar, renombrar, carpeta nueva (`Ctrl+Mayús+N`) y papelera.
+- Copiar la ruta de un archivo o carpeta con clic derecho → Copiar ruta.
 - Arrastrar archivos a otra carpeta, a la barra de lugares o a otras apps (navegador, AidyChat…).
 - Barra de ruta con migas: clic en cualquier carpeta para volver a ella; `Ctrl+L` o el lápiz
   para escribir una ruta.
@@ -14,6 +15,10 @@ funciona en cualquier distribución y se distribuye por separado.
   («fac»). `Intro` abre la primera, `Retroceso` borra una letra y `Esc` vuelve a mostrar todo.
 - Panel de detalles a la derecha con previsualización de imágenes, datos del archivo y
   botones Abrir / Abrir con… (`F9` lo muestra u oculta).
+- Icono propio para cada carpeta: clic derecho → Propiedades → Cambiar icono. Sirve un icono
+  del tema o una imagen; se guarda en `.directory`, el mismo formato que usa Dolphin.
+- Recuerda la última carpeta, la vista, el orden, los ocultos y el panel de detalles
+  (en `~/.config/aidycexplorer/settings.ini`).
 - Espacio libre del disco en la barra de estado y tamaño total de lo seleccionado.
 - Tamaño de carpetas: al seleccionar una carpeta se calcula en segundo plano (la ventana
   no se congela); «Ver cuánto pesan las carpetas» llena la columna Tamaño de todas para
@@ -23,10 +28,18 @@ funciona en cualquier distribución y se distribuye por separado.
   de la carpeta; `Espacio` pausa, `←`/`→` salta 5 s, `N`/`P` siguiente/anterior,
   `F` pantalla completa. Cerrar el explorador no corta la música.
 - Extraer comprimidos: doble clic o clic derecho → «Extraer aquí» / «Extraer en…». Admite
-  zip, 7z, rar, tar (gz, bz2, xz, zst), gz, bz2 y xz. Si trae varios elementos crea una carpeta con su
-  nombre; nunca reemplaza archivos y se puede cancelar. Pide la contraseña de los zip y 7z
-  protegidos (los rar con contraseña no se admiten).
-- Abrir con… para elegir la aplicación (y, si quieres, dejarla como predeterminada).
+  zip, 7z, rar, tar (gz, bz2, xz, zst), gz, bz2 y xz. Si trae varios elementos crea una carpeta
+  con su nombre; nunca reemplaza archivos y se puede cancelar. Pide la contraseña de los zip y
+  7z protegidos (los rar con contraseña no se admiten).
+- Discos en la barra lateral: memorias USB, particiones y lo que esté en `/mnt`, `/media` o
+  `/etc/fstab`. Los que están sin montar salen atenuados: un clic los monta y los abre. El
+  botón ⏏ los expulsa.
+- Abrir en terminal, con clic derecho sobre una carpeta (usa `$TERMINAL` o la primera que
+  encuentre instalada).
+- Abrir con… lista todos los programas instalados, con buscador. «Usar siempre» lo deja como
+  predeterminado para ese tipo, también en lugar del reproductor integrado.
+- Barra lateral a tu gusto: clic derecho en una carpeta → Anclar en. Clic derecho en la propia
+  barra para crear, renombrar o quitar secciones.
 - En AidyCOS, `Super+E` abre el explorador y las carpetas del sistema también lo usan.
 
 ```bash
@@ -46,9 +59,14 @@ Añade opciones así: `… | bash -s -- --system --default`. En Debian/Ubuntu ta
 descargar el `.deb` de la página de
 [Releases](https://github.com/aidycsolutions-ctrl/aidycexplorer/releases).
 
+Ese comando compila el programa, así que necesita [Rust](https://rustup.rs) 1.92 o superior.
+Con un paquete ya compilado no hace falta.
+
 ### Construir los paquetes
 
-Construye los paquetes desde esta carpeta (necesita `dpkg-deb`; `fakeroot` es opcional):
+Construye los paquetes desde esta carpeta (necesita Rust y `dpkg-deb`; `fakeroot` es opcional).
+El resultado solo funciona en sistemas con una glibc igual o más nueva que la del equipo donde
+se construye: hazlo en la distribución más antigua que quieras cubrir.
 
 ```bash
 ./build-dist.sh
@@ -56,20 +74,20 @@ Construye los paquetes desde esta carpeta (necesita `dpkg-deb`; `fakeroot` es op
 
 Deja en `dist/`:
 
-- `aidycexplorer_<versión>_all.deb` para Debian, Ubuntu, Linux Mint y derivadas:
+- `aidycexplorer_<versión>_amd64.deb` para Debian, Ubuntu, Linux Mint y derivadas:
 
   ```bash
-  sudo apt install ./aidycexplorer_1.2.0_all.deb
+  sudo apt install ./aidycexplorer_2.0.0_amd64.deb
   ```
 
-  Instala también GTK, PyGObject y (recomendado) GStreamer para el reproductor.
+  Instala también GTK, GStreamer y (recomendado) sus complementos para el reproductor.
   Se quita con `sudo apt remove aidycexplorer`.
 
-- `aidycexplorer-<versión>.tar.gz` para cualquier Linux (Fedora, Arch, openSUSE…):
+- `aidycexplorer-<versión>-x86_64.tar.gz` para cualquier Linux (Fedora, Arch, openSUSE…):
 
   ```bash
-  tar xf aidycexplorer-1.2.0.tar.gz
-  cd aidycexplorer-1.2.0
+  tar xf aidycexplorer-2.0.0-x86_64.tar.gz
+  cd aidycexplorer-2.0.0-x86_64
   ./install.sh            # solo tu usuario, en ~/.local (sin sudo)
   ./install.sh --system   # todos los usuarios, en /opt/aidyc (pide sudo)
   ./install.sh --default  # además, que abra las carpetas por defecto
@@ -79,23 +97,22 @@ Deja en `dist/`:
   El instalador deja una copia en `~/.local/share/aidycexplorer/uninstall.sh`
   (o en `/opt/aidyc/aidycexplorer/` con `--system`).
 
-Requisitos: Python 3.9 o superior, PyGObject y GTK 3. El reproductor integrado usa
-GStreamer; sin él, los audios y videos se abren con la aplicación del sistema.
-Para extraer usa `bsdtar` (paquete `libarchive-tools`) y, si hay contraseña, `7z` (paquete `7zip`).
+Requisitos: GTK 3 y GStreamer. Sin el complemento `playbin` (gst-plugins-base) los audios y
+videos se abren con la aplicación del sistema; para ver video dentro del reproductor hace falta
+además `gtksink` (`gst-plugin-gtk` en Arch, `gstreamer1.0-gtk3` en Debian).
 
-## Desarrollo
+### Desarrollo
 
-Este repositorio es la única copia del código. AidyCOS no lo lleva dentro: al instalar
-o actualizar el perfil descarga `main` de aquí, como hace con la barra Jugoo.
+Este repositorio es la única copia del código. AidyCOS no lo lleva dentro: al instalar o
+actualizar el perfil descarga `main` de aquí, como hace con la barra Jugoo.
 
 ```bash
-python3 -m aidycexplorer              # probarlo desde esta carpeta, sin instalar
-python3 -m unittest discover -s tests # pruebas
-./install.sh --system --no-deps       # ponerlo en /opt/aidyc/aidycexplorer de este PC
-./publicar.sh                         # subir main y crear la release de la versión actual
+cargo run -- ~/Descargas
+cargo test
+./publicar.sh   # subir main y crear la release de la versión actual
 ```
 
-Para probar en AidyCOS una copia local antes de subirla:
-`AIDYCOS_AIDYCEXPLORER_SOURCE=~/ruta/aidycexplorer scripts/install-debian-profile.sh` desde AidyCOS.
+Para compilar hacen falta las cabeceras de GTK 3 y GStreamer (`libgtk-3-dev` y
+`libgstreamer1.0-dev` en Debian). `make-icons.py` solo se usa para regenerar los iconos.
 
 Licencia MIT (ver `LICENSE`).

@@ -1,0 +1,16 @@
+[package]
+name = "aidycexplorer"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.92"
+description = "Explorador de archivos ligero y moderno (GTK 3)"
+license = "MIT"
+repository = "https://github.com/aidycsolutions-ctrl/aidycexplorer"
+
+[dependencies]
+gtk = { version = "0.19", features = ["v3_22"] }
+gstreamer = "0.25"
+
+[profile.release]
+lto = "thin"
+strip = true
