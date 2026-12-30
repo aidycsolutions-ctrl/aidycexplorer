@@ -26,6 +26,13 @@ funciona en cualquier distribución y se distribuye por separado.
 - Reproductor integrado de audio y video: doble clic en el archivo. Sigue con los demás
   de la carpeta; `Espacio` pausa, `←`/`→` salta 5 s, `N`/`P` siguiente/anterior,
   `F` pantalla completa. Cerrar el explorador no corta la música.
+- Extraer comprimidos: doble clic o clic derecho → «Extraer aquí» / «Extraer en…». Admite
+  zip, 7z, rar, tar (gz, bz2, xz, zst), gz, bz2 y xz. Si trae varios elementos crea una carpeta
+  con su nombre; nunca reemplaza archivos y se puede cancelar. Pide la contraseña de los zip y
+  7z protegidos (los rar con contraseña no se admiten).
+- Discos en la barra lateral: memorias USB, particiones y lo que esté en `/mnt`, `/media` o
+  `/etc/fstab`. Los que están sin montar salen atenuados: un clic los monta y los abre. El
+  botón ⏏ los expulsa.
 - Abrir en terminal, con clic derecho sobre una carpeta (usa `$TERMINAL` o la primera que
   encuentre instalada).
 - Abrir con… lista todos los programas instalados, con buscador. «Usar siempre» lo deja como

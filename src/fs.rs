@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gtk::gio::{self, prelude::*};
 use gtk::glib;
 
+use crate::archives::is_archive;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Location {
     Trash,
@@ -156,7 +158,7 @@ pub fn kind_label(path: &Path, is_dir: bool) -> String {
         "doc" | "docx" | "odt" | "rtf" => "Documento",
         "xls" | "xlsx" | "ods" | "csv" => "Hoja de cálculo",
         "ppt" | "pptx" | "odp" => "Presentación",
-        "zip" | "tar" | "gz" | "tgz" | "xz" | "bz2" | "7z" | "rar" => "Archivo comprimido",
+        _ if is_archive(path) => "Archivo comprimido",
         "deb" => "Paquete",
         "appimage" => "Aplicación",
         "desktop" => "Lanzador",
@@ -186,7 +188,8 @@ pub fn icon_name(entry: &DirEntry) -> &'static str {
     }
     match extension(&entry.path).as_str() {
         "pdf" => "application-pdf",
-        "zip" | "tar" | "gz" | "7z" | "deb" => "package-x-generic",
+        "deb" => "package-x-generic",
+        _ if is_archive(&entry.path) => "package-x-generic",
         "py" | "sh" => "text-x-script",
         "desktop" => "application-x-desktop",
         _ => "text-x-generic",
@@ -448,10 +451,12 @@ fn validate_name(name: &str) -> io::Result<&str> {
     Ok(name)
 }
 
-fn unique_destination(directory: &Path, name: &OsStr) -> PathBuf {
+/// Una ruta libre en `directory`: «nombre (copia).txt». El punto de «v1.2» en una carpeta
+/// no es una extensión.
+pub fn unique_destination(directory: &Path, name: &OsStr, is_dir: bool) -> PathBuf {
     let as_path = Path::new(name);
     let (stem, suffix) = match as_path.extension() {
-        Some(ext) if !ext.is_empty() && !is_hidden(name) => {
+        Some(ext) if !is_dir && !ext.is_empty() && !is_hidden(name) => {
             let mut suffix = OsString::from(".");
             suffix.push(ext);
             (as_path.file_stem().unwrap_or(name), suffix)
@@ -480,7 +485,11 @@ fn destination(src: &Path, dest_dir: &Path, verb: &str) -> io::Result<PathBuf> {
         return fail(format!("No se puede {verb} una carpeta dentro de sí misma"));
     }
     fs::create_dir_all(dest_dir)?;
-    Ok(unique_destination(dest_dir, name_of(src)?))
+    Ok(unique_destination(
+        dest_dir,
+        name_of(src)?,
+        is_real_dir(src),
+    ))
 }
 
 pub fn copy_entry(src: &Path, dest_dir: &Path) -> io::Result<()> {
@@ -589,14 +598,21 @@ pub fn drop_sources(sources: Vec<PathBuf>, dest_dir: &Path) -> Vec<PathBuf> {
 
 // --- Papelera ---------------------------------------------------------------
 
+#[cfg(not(test))]
+fn data_dir() -> PathBuf {
+    glib::user_data_dir()
+}
+#[cfg(test)]
+use tests::data_dir;
+
 pub fn trash_files() -> PathBuf {
-    glib::user_data_dir().join("Trash/files")
+    data_dir().join("Trash/files")
 }
 
 fn trash_info(trash_name: &OsStr) -> PathBuf {
     let mut name = trash_name.to_os_string();
     name.push(".trashinfo");
-    glib::user_data_dir().join("Trash/info").join(name)
+    data_dir().join("Trash/info").join(name)
 }
 
 pub fn move_to_trash(path: &Path) -> io::Result<()> {
@@ -675,7 +691,7 @@ pub fn restore_trash(path: &Path) -> io::Result<PathBuf> {
     let target = read_origin(&trash_info(name)).unwrap_or_else(|| glib::home_dir().join(name));
     let parent = target.parent().unwrap_or(Path::new("/"));
     fs::create_dir_all(parent)?;
-    let dest = unique_destination(parent, name_of(&target)?);
+    let dest = unique_destination(parent, name_of(&target)?, is_real_dir(path));
     move_path(path, &dest)?;
     forget_trash_info(path)?;
     Ok(dest)
@@ -786,6 +802,12 @@ mod tests {
         dir
     }
 
+    /// Las pruebas nunca usan la papelera de verdad.
+    pub fn data_dir() -> PathBuf {
+        static DIR: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| scratch("trash"));
+        DIR.join("data")
+    }
+
     #[test]
     fn texts() {
         assert_eq!(human_size(1023), "1023 B");
@@ -849,7 +871,7 @@ mod tests {
         assert_eq!(fs::read_to_string(dest.join("roto (copia)")).unwrap(), "x");
 
         assert_eq!(
-            unique_destination(&dest, OsStr::new("n.txt")),
+            unique_destination(&dest, OsStr::new("n.txt"), false),
             dest.join("n.txt")
         );
         assert!(rename_entry(&dest.join("src"), "src (copia)").is_err());
@@ -906,9 +928,9 @@ mod tests {
 
     #[test]
     fn trash_round_trip() {
-        let dir = scratch("trash");
-        std::env::set_var("XDG_DATA_HOME", dir.join("data"));
-        assert!(trash_files().starts_with(&dir), "no tocar la papelera real");
+        let data = data_dir();
+        let dir = data.parent().unwrap();
+        assert!(trash_files().starts_with(dir), "no tocar la papelera real");
         let file = dir.join("año #1 50%.txt");
         for text in ["uno", "dos"] {
             fs::write(&file, text).unwrap();

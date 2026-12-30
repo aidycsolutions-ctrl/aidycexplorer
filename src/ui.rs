@@ -2,10 +2,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use gtk::gdk::{DragAction, ModifierType};
@@ -15,6 +18,8 @@ use gtk::glib::{self, clone, Propagation};
 use gtk::prelude::*;
 use gtk::{gdk, pango};
 
+use crate::archives;
+use crate::disks;
 use crate::fs::{self, count, human_size, DirEntry, Location};
 use crate::player;
 use crate::settings::{self, Section};
@@ -90,9 +95,27 @@ const DEVICES: &str = "Dispositivos";
 
 /// Lo que hay detrás de cada fila de la barra lateral.
 struct Place {
-    /// `None` en el aviso de una sección vacía.
+    /// `None` en un disco sin montar y en el aviso de una sección vacía.
     target: Option<Location>,
     pinned: bool,
+    disk: Option<Disk>,
+}
+
+/// Lo que se puede hacer con un disco. `System` son los que GVfs no lleva.
+#[derive(Clone)]
+enum Disk {
+    Eject(gio::Mount),
+    EjectSystem(PathBuf),
+    Mount(gio::Volume),
+    MountSystem(PathBuf),
+}
+
+/// La extracción en marcha.
+struct Extraction {
+    archive: PathBuf,
+    dest: PathBuf,
+    cancel: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
 }
 
 #[derive(Default)]
@@ -152,6 +175,14 @@ struct Explorer {
     /// GTK 3 no guarda los gestos: sin esto dejaría de funcionar.
     places_click: gtk::GestureMultiPress,
     place_rows: RefCell<Vec<Place>>,
+    /// Deja de avisar si nadie lo guarda.
+    volumes: gio::VolumeMonitor,
+    extraction: RefCell<Option<Extraction>>,
+    /// Comprimido, destino y contraseña de las que esperan.
+    extract_queue: RefCell<VecDeque<(PathBuf, PathBuf, Option<String>)>>,
+    extract_box: gtk::Box,
+    extract_spinner: gtk::Spinner,
+    extract_label: gtk::Label,
     history: RefCell<History>,
     view_mode: Cell<ViewMode>,
     sort: Cell<Sort>,
@@ -191,6 +222,7 @@ pub fn run(argument: Option<&OsStr>) {
         explorer,
         move |_| {
             explorer.sizer.close();
+            explorer.stop_extractions();
             // Cerrar el explorador no corta la música: se sale al cerrar el reproductor.
             match player::window() {
                 Some(player) => {
@@ -425,14 +457,44 @@ fn apps_for(content: &str) -> (Vec<gio::AppInfo>, usize) {
     (apps, suggested)
 }
 
-fn mounted_places() -> Vec<(String, PathBuf)> {
-    let skip = [PathBuf::from("/"), "/home".into(), glib::home_dir()];
-    gio::VolumeMonitor::get()
-        .mounts()
-        .into_iter()
-        .filter_map(|mount| Some((mount.name().to_string(), mount.root().path()?)))
-        .filter(|(_, path)| !skip.contains(path))
-        .collect()
+fn gio_reason(error: glib::Error) -> Option<String> {
+    // El usuario ya lo sabe: canceló, o el propio diálogo se lo explicó.
+    let known = [
+        gio::IOErrorEnum::FailedHandled,
+        gio::IOErrorEnum::Cancelled,
+        gio::IOErrorEnum::Pending,
+        gio::IOErrorEnum::AlreadyMounted,
+    ];
+    (!known.iter().any(|kind| error.matches(*kind))).then(|| error.message().to_owned())
+}
+
+/// `mount` o `umount` de algo que ya está en /etc/fstab o en la tabla de montajes: primero
+/// como el usuario y, si no puede, pidiendo la contraseña de administrador.
+fn run_as_needed(
+    program: &str,
+    path: &Path,
+    done: impl FnOnce(Result<(), Option<String>>) + 'static,
+) {
+    const SCRIPT: &str = r#""$0" -- "$1" 2>/dev/null || exec pkexec "$0" -- "$1""#;
+    let flags = gio::SubprocessFlags::STDERR_PIPE | gio::SubprocessFlags::STDOUT_SILENCE;
+    let argv = ["sh", "-c", SCRIPT, program].map(OsStr::new);
+    let argv = [&argv[..], &[path.as_os_str()]].concat();
+    match gio::SubprocessLauncher::new(flags).spawn(&argv) {
+        Err(error) => done(Err(Some(error.to_string()))),
+        Ok(process) => {
+            let ended = process.clone();
+            process.communicate_utf8_async(None, gio::Cancellable::NONE, move |output| {
+                done(if ended.is_successful() {
+                    Ok(())
+                } else if ended.has_exited() && ended.exit_status() == 126 {
+                    Err(None) // se cerró el diálogo de la contraseña
+                } else {
+                    let text = output.ok().and_then(|(_, stderr)| stderr);
+                    Err(Some(text.unwrap_or_default().trim().to_owned()))
+                });
+            });
+        }
+    }
 }
 
 impl Explorer {
@@ -534,6 +596,12 @@ impl Explorer {
             location: RefCell::new(Location::Folder(glib::home_dir())),
             entries: RefCell::default(),
             place_rows: RefCell::default(),
+            volumes: gio::VolumeMonitor::get(),
+            extraction: RefCell::default(),
+            extract_queue: RefCell::default(),
+            extract_box: gtk::Box::new(gtk::Orientation::Horizontal, 8),
+            extract_spinner: gtk::Spinner::new(),
+            extract_label: gtk::Label::new(None),
             history: RefCell::default(),
             view_mode: Cell::new(ViewMode::List),
             sort: Cell::new(Sort::Name),
@@ -555,6 +623,7 @@ impl Explorer {
         explorer.build();
         explorer.connect_views();
         explorer.connect_drops();
+        explorer.watch_disks();
         explorer.refresh_places();
         explorer
     }
@@ -1046,6 +1115,22 @@ impl Explorer {
         bar.pack_start(&self.prefix_button, false, false, 0);
         bar.pack_end(&self.free_bar, false, false, 0);
         bar.pack_end(&self.free_label, false, false, 0);
+
+        self.extract_label
+            .set_ellipsize(pango::EllipsizeMode::Middle);
+        self.extract_label.set_max_width_chars(36);
+        let cancel = gtk::Button::with_label("Cancelar");
+        cancel.set_tooltip_text(Some("Cancelar la extracción"));
+        self.on_click(&cancel, Self::cancel_extractions);
+        self.extract_box
+            .pack_start(&self.extract_spinner, false, false, 0);
+        self.extract_box
+            .pack_start(&self.extract_label, false, false, 0);
+        self.extract_box.pack_start(&cancel, false, false, 0);
+        self.extract_box.show_all();
+        self.extract_box.hide();
+        self.extract_box.set_no_show_all(true);
+        bar.pack_end(&self.extract_box, false, false, 0);
         bar
     }
 
@@ -1143,6 +1228,9 @@ impl Explorer {
                 let target = this.place_at(Some(row));
                 if let Some(target) = target {
                     this.navigate(target, None);
+                } else if let Some((label, disk)) = this.disk_at(row) {
+                    this.use_disk(&label, disk);
+                    this.mark_place();
                 }
             }
         ));
@@ -1402,7 +1490,7 @@ impl Explorer {
 
     // --- Lugares ------------------------------------------------------------
 
-    fn refresh_places(&self) {
+    fn refresh_places(self: &Rc<Self>) {
         for child in self.places.children() {
             self.places.remove(&child);
         }
@@ -1444,33 +1532,257 @@ impl Explorer {
             DEVICES,
             "Sistema de archivos",
         );
-        for (label, path) in mounted_places() {
-            let removable = ["/media", "/run/media", "/mnt"]
-                .iter()
-                .any(|base| path.starts_with(base));
-            let icon = if removable {
-                "drive-removable-media-symbolic"
-            } else {
-                "drive-harddisk-symbolic"
-            };
-            let tooltip = path.display().to_string();
-            self.add_place(&label, Location::Folder(path), icon, DEVICES, &tooltip);
-        }
+        self.add_disks();
         self.places.show_all();
         self.mark_place();
     }
 
+    fn add_disks(self: &Rc<Self>) {
+        const DISK: &str = "drive-harddisk-symbolic";
+        let read = |path| std::fs::read(path).unwrap_or_default();
+        let table = read(disks::MOUNTS);
+        let system = disks::mounted(&table);
+        let skip = [PathBuf::from("/"), "/home".into(), glib::home_dir()];
+
+        let mut shown: Vec<PathBuf> = Vec::new();
+        for mount in self.volumes.mounts() {
+            let Some(path) = mount.root().path() else {
+                continue;
+            };
+            if mount.is_shadowed() || skip.contains(&path) {
+                continue;
+            }
+            let disk =
+                (mount.can_eject() || mount.can_unmount()).then(|| Disk::Eject(mount.clone()));
+            let icon = "drive-removable-media-symbolic";
+            self.add_disk(
+                &mount.name(),
+                Some(&path),
+                icon,
+                &path.display().to_string(),
+                disk,
+            );
+            shown.push(path);
+        }
+        for disk in &system {
+            if !shown.contains(&disk.path) {
+                let tooltip = format!("{}\n{}", disk.path.display(), disk.device.display());
+                let action = Some(Disk::EjectSystem(disk.path.clone()));
+                self.add_disk(
+                    &base_name(&disk.path),
+                    Some(&disk.path),
+                    DISK,
+                    &tooltip,
+                    action,
+                );
+            }
+        }
+
+        let real = |device: &Path| device.canonicalize().unwrap_or_else(|_| device.into());
+        let mut offered: Vec<PathBuf> = system.iter().map(|disk| real(&disk.device)).collect();
+        for volume in self.volumes.volumes() {
+            let device = volume
+                .identifier("unix-device")
+                .map(|device| real(Path::new(device.as_str())));
+            if volume.get_mount().is_some()
+                || !volume.can_mount()
+                || device
+                    .as_ref()
+                    .is_some_and(|device| offered.contains(device))
+            {
+                continue;
+            }
+            let tooltip = "Sin montar: clic para montarlo y abrirlo";
+            self.add_disk(
+                &volume.name(),
+                None,
+                DISK,
+                tooltip,
+                Some(Disk::Mount(volume.clone())),
+            );
+            offered.extend(device);
+        }
+        for disk in disks::pending(&read("/etc/fstab"), &table, Path::exists) {
+            if !offered.contains(&real(&disk.device)) {
+                let tooltip = format!("Sin montar: clic para montarlo en {}", disk.path.display());
+                let action = Some(Disk::MountSystem(disk.path.clone()));
+                self.add_disk(&base_name(&disk.path), None, DISK, &tooltip, action);
+            }
+        }
+    }
+
+    fn add_disk(
+        self: &Rc<Self>,
+        label: &str,
+        path: Option<&Path>,
+        icon_name: &str,
+        tooltip: &str,
+        disk: Option<Disk>,
+    ) {
+        let target = path.map(|path| Location::Folder(path.into()));
+        let content = self.add_place(label, target, icon_name, DEVICES, tooltip);
+        if path.is_none() {
+            content.style_context().add_class("unmounted");
+        } else if let Some(disk) = disk.clone() {
+            let eject = icon_button("media-eject-symbolic", &format!("Expulsar {label}"));
+            eject.style_context().add_class("eject");
+            let label = label.to_owned();
+            eject.connect_clicked(clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_| this.use_disk(&label, disk.clone())
+            ));
+            content.pack_end(&eject, false, false, 0);
+        }
+        if let Some(place) = self.place_rows.borrow_mut().last_mut() {
+            place.disk = disk;
+        }
+    }
+
+    fn disk_at(&self, row: &gtk::ListBoxRow) -> Option<(String, Disk)> {
+        let index = usize::try_from(row.index()).ok()?;
+        let disk = self.place_rows.borrow().get(index)?.disk.clone()?;
+        let label = match &disk {
+            Disk::Eject(mount) => mount.name().into(),
+            Disk::Mount(volume) => volume.name().into(),
+            Disk::EjectSystem(path) | Disk::MountSystem(path) => base_name(path),
+        };
+        Some((label, disk))
+    }
+
+    /// Los discos aparecen y desaparecen de la barra al conectarlos o montarlos.
+    fn watch_disks(self: &Rc<Self>) {
+        let refresh = clone!(
+            #[weak(rename_to = this)]
+            self,
+            move || this.refresh_places()
+        );
+        let again = refresh.clone();
+        self.volumes.connect_mount_added(move |_, _| again());
+        let again = refresh.clone();
+        self.volumes.connect_mount_removed(move |_, _| again());
+        let again = refresh.clone();
+        self.volumes.connect_volume_added(move |_, _| again());
+        let again = refresh.clone();
+        self.volumes.connect_volume_removed(move |_, _| again());
+        // Lo de /mnt no pasa por GVfs.
+        // shortcut: se compara cada 2 s; el núcleo puede avisar, pero glib-rs no lo expone.
+        let read = || std::fs::read(disks::MOUNTS).unwrap_or_default();
+        let mut before = read();
+        glib::timeout_add_seconds_local(2, move || {
+            let now = read();
+            if now != before {
+                before = now;
+                refresh();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    /// Monta el disco y lo abre, o lo expulsa si ya estaba montado.
+    fn use_disk(self: &Rc<Self>, label: &str, disk: Disk) {
+        let operation = gtk::MountOperation::new(Some(&self.window));
+        let this = Rc::downgrade(self);
+        let name = label.to_owned();
+        match disk {
+            Disk::Mount(volume) => {
+                self.status.set_text(&format!("Montando {label}…"));
+                let mounted = volume.clone();
+                volume.mount(
+                    gio::MountMountFlags::NONE,
+                    Some(&operation),
+                    gio::Cancellable::NONE,
+                    move |result| {
+                        if let Some(this) = this.upgrade() {
+                            let path = mounted.get_mount().and_then(|mount| mount.root().path());
+                            this.on_mounted(&name, path, result.map_err(gio_reason));
+                        }
+                    },
+                );
+            }
+            Disk::MountSystem(path) => {
+                self.status.set_text(&format!("Montando {label}…"));
+                run_as_needed("mount", &path.clone(), move |result| {
+                    if let Some(this) = this.upgrade() {
+                        this.on_mounted(&name, Some(path), result);
+                    }
+                });
+            }
+            Disk::Eject(mount) => {
+                self.leave(mount.root().path());
+                let eject = mount.can_eject();
+                let done = move |result: Result<(), glib::Error>| {
+                    if let Some(this) = this.upgrade() {
+                        this.on_ejected(&name, eject, result.map_err(gio_reason));
+                    }
+                };
+                let flags = gio::MountUnmountFlags::NONE;
+                let (operation, none) = (Some(&operation), gio::Cancellable::NONE);
+                if eject {
+                    mount.eject_with_operation(flags, operation, none, done);
+                } else {
+                    mount.unmount_with_operation(flags, operation, none, done);
+                }
+            }
+            Disk::EjectSystem(path) => {
+                self.leave(Some(path.clone()));
+                run_as_needed("umount", &path, move |result| {
+                    if let Some(this) = this.upgrade() {
+                        this.on_ejected(&name, false, result);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Estar dentro de un disco impide expulsarlo.
+    fn leave(self: &Rc<Self>, disk: Option<PathBuf>) {
+        if !self.in_trash() && disk.is_some_and(|disk| self.folder().starts_with(disk)) {
+            self.home();
+        }
+    }
+
+    /// El error es `None` si no hay nada que contarle al usuario.
+    fn on_mounted(
+        self: &Rc<Self>,
+        label: &str,
+        path: Option<PathBuf>,
+        result: Result<(), Option<String>>,
+    ) {
+        self.refresh_places();
+        self.update_status();
+        match (result, path) {
+            (Ok(()), Some(path)) => self.navigate(Location::Folder(path), None),
+            (Err(Some(error)), _) => self.error(&format!("No se pudo montar {label}:\n{error}")),
+            _ => {}
+        }
+    }
+
+    fn on_ejected(self: &Rc<Self>, label: &str, unplug: bool, result: Result<(), Option<String>>) {
+        self.refresh_places();
+        match result {
+            Ok(()) if unplug => self
+                .status
+                .set_text(&format!("Ya puedes desconectar {label}")),
+            Ok(()) => self.status.set_text(&format!("{label} está desmontado")),
+            Err(Some(error)) => self.error(&format!("No se pudo expulsar {label}:\n{error}")),
+            Err(None) => {}
+        }
+    }
+
+    /// Devuelve el contenido de la fila, por si hay que añadirle algo.
     fn add_place(
         &self,
         label: &str,
-        target: Location,
+        target: impl Into<Option<Location>>,
         icon_name: &str,
         section: &str,
         tooltip: &str,
-    ) {
+    ) -> gtk::Box {
         self.place_rows.borrow_mut().push(Place {
-            target: Some(target),
+            target: target.into(),
             pinned: false,
+            disk: None,
         });
         let row = gtk::ListBoxRow::new();
         row.set_widget_name(section);
@@ -1483,6 +1795,7 @@ impl Explorer {
         content.pack_start(&text, true, true, 0);
         row.add(&content);
         self.places.add(&row);
+        content
     }
 
     fn add_pins(&self, section: &str, folders: Vec<PathBuf>) {
@@ -1502,6 +1815,7 @@ impl Explorer {
         self.place_rows.borrow_mut().push(Place {
             target: None,
             pinned: false,
+            disk: None,
         });
         let row = gtk::ListBoxRow::new();
         row.set_widget_name(section);
@@ -1518,7 +1832,7 @@ impl Explorer {
     }
 
     /// Guarda un cambio de la barra lateral y la vuelve a pintar.
-    fn change_places(&self, change: impl FnOnce(&mut Vec<Section>)) {
+    fn change_places(self: &Rc<Self>, change: impl FnOnce(&mut Vec<Section>)) {
         if let Err(error) = settings::edit_sections(change) {
             self.error(&format!("No se pudo guardar la barra lateral:\n{error}"));
         }
@@ -1527,7 +1841,7 @@ impl Explorer {
 
     /// Pide el nombre de una sección; `current` es el que tiene si ya existe.
     fn ask_section(&self, title: &str, current: &str) -> Option<String> {
-        let name = self.prompt(title, "Nombre de la sección:", current)?;
+        let name = self.prompt(title, "Nombre de la sección:", current, false)?;
         let name = name.trim();
         if name.is_empty() || name == current {
             return None;
@@ -1599,6 +1913,16 @@ impl Explorer {
             menu.append(&self.pin_item("Mover a", &folder));
             self.menu_action(&menu, "Quitar de la barra", move |this| {
                 this.change_places(|all| settings::pin(all, &folder, None));
+            });
+            menu.append(&gtk::SeparatorMenuItem::new());
+        }
+        if let Some((label, disk)) = row.as_ref().and_then(|row| self.disk_at(row)) {
+            let action = match disk {
+                Disk::Mount(_) | Disk::MountSystem(_) => "Montar",
+                Disk::Eject(_) | Disk::EjectSystem(_) => "Expulsar",
+            };
+            self.menu_action(&menu, action, move |this| {
+                this.use_disk(&label, disk.clone())
             });
             menu.append(&gtk::SeparatorMenuItem::new());
         }
@@ -2268,11 +2592,173 @@ impl Explorer {
         if self.plays_here(entry) && player::play(&entry.path, self.hidden_button.is_active()) {
             return;
         }
+        if self.is_archive(entry) && !settings::opens_outside(&fs::content_type(&entry.path)) {
+            self.ask_archive(entry);
+            return;
+        }
         let uri = fs::uri_of(&entry.path);
         if let Err(error) = gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)
         {
             self.error(&format!("No se pudo abrir {}:\n{error}", entry.name));
         }
+    }
+
+    // --- Extraer comprimidos -------------------------------------------------
+
+    fn is_archive(&self, entry: &DirEntry) -> bool {
+        !entry.is_dir && !self.in_trash() && archives::is_archive(&entry.path)
+    }
+
+    fn ask_archive(self: &Rc<Self>, entry: &DirEntry) {
+        let text = format!(
+            "¿Extraer «{}»?\nSe extraerá en esta misma carpeta, sin reemplazar nada.",
+            entry.name
+        );
+        let dialog = self.message_dialog(gtk::MessageType::Question, gtk::ButtonsType::None, &text);
+        dialog.add_button("Cancelar", gtk::ResponseType::Cancel);
+        dialog.add_button("Abrir con…", gtk::ResponseType::No);
+        dialog
+            .add_button("Extraer aquí", gtk::ResponseType::Ok)
+            .style_context()
+            .add_class("suggested-action");
+        dialog.set_default_response(gtk::ResponseType::Ok);
+        match run_dialog(&dialog) {
+            gtk::ResponseType::Ok => {
+                self.queue_extractions(vec![entry.path.clone()], self.folder());
+            }
+            gtk::ResponseType::No => self.open_with_selected(),
+            _ => {}
+        }
+    }
+
+    fn extract_here(self: &Rc<Self>) {
+        self.queue_extractions(self.selected_paths(), self.folder());
+    }
+
+    fn extract_to(self: &Rc<Self>) {
+        let paths = self.selected_paths();
+        let dialog = gtk::FileChooserDialog::with_buttons(
+            Some("Extraer en…"),
+            Some(&self.window),
+            gtk::FileChooserAction::SelectFolder,
+            &[
+                ("Cancelar", gtk::ResponseType::Cancel),
+                ("Extraer", gtk::ResponseType::Ok),
+            ],
+        );
+        style_dialog(&dialog);
+        dialog.set_current_folder(self.folder());
+        let (response, dest) = run_form(&dialog, || dialog.filename());
+        if let Some(dest) = dest.filter(|_| response == gtk::ResponseType::Ok) {
+            self.queue_extractions(paths, dest);
+        }
+    }
+
+    /// Se extrae de uno en uno; los demás esperan.
+    fn queue_extractions(self: &Rc<Self>, paths: Vec<PathBuf>, dest: PathBuf) {
+        self.extract_queue
+            .borrow_mut()
+            .extend(paths.into_iter().map(|path| (path, dest.clone(), None)));
+        if self.extraction.borrow().is_none() {
+            self.next_extraction();
+        } else {
+            self.update_extract_box();
+        }
+    }
+
+    fn next_extraction(&self) {
+        let next = self.extract_queue.borrow_mut().pop_front();
+        let job = next.map(|(archive, dest, password)| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (path, target, cancelled) = (archive.clone(), dest.clone(), cancel.clone());
+            let thread = std::thread::spawn(move || {
+                let result = archives::extract(&path, &target, password.as_deref(), &cancelled);
+                glib::idle_add_once(move || {
+                    if let Some(explorer) = EXPLORER.with_borrow(Weak::upgrade) {
+                        explorer.on_extracted(result);
+                    }
+                });
+            });
+            Extraction {
+                archive,
+                dest,
+                cancel,
+                thread,
+            }
+        });
+        self.extraction.replace(job);
+        self.update_extract_box();
+    }
+
+    fn update_extract_box(&self) {
+        let job = self.extraction.borrow();
+        self.extract_box.set_visible(job.is_some());
+        let Some(job) = job.as_ref() else {
+            self.extract_spinner.stop();
+            return;
+        };
+        let waiting = match self.extract_queue.borrow().len() {
+            0 => String::new(),
+            more => format!(" (faltan {more})"),
+        };
+        self.extract_label
+            .set_text(&format!("Extrayendo {}…{waiting}", base_name(&job.archive)));
+        self.extract_spinner.start();
+    }
+
+    fn cancel_extractions(self: &Rc<Self>) {
+        self.extract_queue.borrow_mut().clear();
+        if let Some(job) = self.extraction.borrow().as_ref() {
+            job.cancel.store(true, Ordering::Relaxed);
+            self.extract_label.set_text("Cancelando…");
+        }
+    }
+
+    /// Al cerrar: espera a que se borre lo que quedó a medias.
+    fn stop_extractions(&self) {
+        self.extract_queue.borrow_mut().clear();
+        if let Some(job) = self.extraction.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            let _ = job.thread.join();
+        }
+    }
+
+    fn on_extracted(self: &Rc<Self>, result: Result<PathBuf, archives::Error>) {
+        let job = self.extraction.borrow();
+        let Some((archive, dest)) = job
+            .as_ref()
+            .map(|job| (job.archive.clone(), job.dest.clone()))
+        else {
+            return; // la ventana se cerró
+        };
+        drop(job);
+        let name = base_name(&archive);
+        match result {
+            Ok(path) => {
+                if !self.in_trash() && self.folder() == dest {
+                    self.pending_select.replace(Some(path.clone()));
+                    self.files_changed();
+                }
+                self.status
+                    .set_text(&format!("Extraído: {}", base_name(&path)));
+            }
+            Err(archives::Error::Cancelled) => self.status.set_text("Extracción cancelada"),
+            Err(archives::Error::PasswordNeeded { wrong }) => {
+                let mut label = format!("Contraseña de «{name}»");
+                if wrong {
+                    label = format!("La contraseña no es correcta. {label}");
+                }
+                let password = self.prompt("Archivo con contraseña", &label, "", true);
+                if let Some(password) = password.filter(|password| !password.is_empty()) {
+                    self.extract_queue
+                        .borrow_mut()
+                        .push_front((archive, dest, Some(password)));
+                }
+            }
+            Err(archives::Error::Failed(error)) => self.error(&format!("{name}\n\n{error}")),
+        }
+        // Hasta aquí sigue puesta: lo que se pida con un diálogo abierto espera su turno.
+        self.next_extraction();
     }
 
     fn open_terminal(self: &Rc<Self>) {
@@ -2303,14 +2789,15 @@ impl Explorer {
         }
         let content = fs::content_type(&entry.path);
         let (apps, mut suggested) = apps_for(&content);
-        // `None` es el reproductor integrado.
+        // `None` es lo que hace el propio explorador: reproducir o extraer.
         let mut apps: Vec<Option<gio::AppInfo>> = apps.into_iter().map(Some).collect();
-        let playable = self.is_playable(entry);
-        if playable {
+        let archive = self.is_archive(entry);
+        let ours = archive || self.is_playable(entry);
+        if ours {
             apps.insert(0, None);
             suggested += 1;
         }
-        let current = if self.plays_here(entry) {
+        let current = if ours && !settings::opens_outside(&content) {
             Some(0)
         } else {
             gio::AppInfo::default_for_type(&content, false).and_then(|default| {
@@ -2333,13 +2820,16 @@ impl Explorer {
         search.set_activates_default(true);
         area.pack_start(&search, false, false, 0);
 
+        let own_name = if archive {
+            "Extraer con AidyCExplorer"
+        } else {
+            "Reproductor de AidyCExplorer"
+        };
         let list = gtk::ListBox::new();
         list.set_activate_on_single_click(false);
         let mut names = Vec::new();
         for app in &apps {
-            let name = app
-                .as_ref()
-                .map_or_else(|| "Reproductor de AidyCExplorer".into(), app_label);
+            let name = app.as_ref().map_or_else(|| own_name.into(), app_label);
             let image = match app.as_ref().and_then(|app| app.icon()) {
                 Some(icon) => gtk::Image::from_gicon(&icon, gtk::IconSize::LargeToolbar),
                 None if app.is_none() => gtk::Image::from_pixbuf(logo_pixbuf(LIST_ICON).as_ref()),
@@ -2424,7 +2914,7 @@ impl Explorer {
                 None => Ok(()),
             }
             .and_then(|()| {
-                if playable {
+                if ours {
                     settings::set_opens_outside(&content, app.is_some())
                 } else {
                     Ok(())
@@ -2436,6 +2926,10 @@ impl Explorer {
             self.update_preview();
         }
         let Some(app) = app else {
+            if archive {
+                self.queue_extractions(vec![entry.path.clone()], self.folder());
+                return;
+            }
             player::play(&entry.path, self.hidden_button.is_active());
             return;
         };
@@ -2558,7 +3052,7 @@ impl Explorer {
         if self.in_trash() {
             return;
         }
-        let Some(name) = self.prompt("Renombrar", "Nombre nuevo", &entry.name) else {
+        let Some(name) = self.prompt("Renombrar", "Nombre nuevo", &entry.name, false) else {
             return;
         };
         if name != entry.name {
@@ -2571,7 +3065,12 @@ impl Explorer {
             self.error("No se pueden crear carpetas en la papelera");
             return;
         }
-        if let Some(name) = self.prompt("Nueva carpeta", "Nombre de la carpeta", "Carpeta nueva") {
+        if let Some(name) = self.prompt(
+            "Nueva carpeta",
+            "Nombre de la carpeta",
+            "Carpeta nueva",
+            false,
+        ) {
             self.finish_naming(fs::make_directory(&self.folder(), &name));
         }
     }
@@ -3125,6 +3624,12 @@ impl Explorer {
             }
             groups.push(group);
         }
+        if !rows.is_empty() && rows.iter().all(|row| self.is_archive(row)) {
+            groups.push(vec![
+                ("Extraer aquí", Self::extract_here, "", none),
+                ("Extraer en…", Self::extract_to, "", none),
+            ]);
+        }
         if trash {
             if !rows.is_empty() {
                 groups.push(vec![("Restaurar", Self::restore_selected, "", none)]);
@@ -3333,7 +3838,7 @@ impl Explorer {
         dialog
     }
 
-    fn prompt(&self, title: &str, label: &str, text: &str) -> Option<String> {
+    fn prompt(&self, title: &str, label: &str, text: &str, secret: bool) -> Option<String> {
         let dialog = self.form_dialog(title, "Aceptar");
         dialog.set_default_size(380, 130);
         let area = dialog.content_area();
@@ -3345,6 +3850,7 @@ impl Explorer {
         let entry = gtk::Entry::new();
         entry.set_text(text);
         entry.set_activates_default(true);
+        entry.set_visibility(!secret);
         area.add(&entry);
         dialog.show_all();
         // Al renombrar se selecciona el nombre sin la extensión.

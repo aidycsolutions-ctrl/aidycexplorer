@@ -62,7 +62,7 @@ Priority: optional
 Architecture: ${arch}
 Installed-Size: ${installed_kb}
 Depends: libc6 (>= ${glibc}), libgtk-3-0t64 | libgtk-3-0, libgstreamer1.0-0t64 | libgstreamer1.0-0
-Recommends: gstreamer1.0-plugins-base, gstreamer1.0-gtk3, gstreamer1.0-plugins-good, adwaita-icon-theme
+Recommends: gstreamer1.0-plugins-base, gstreamer1.0-gtk3, gstreamer1.0-plugins-good, libarchive-tools, 7zip | p7zip-full, gvfs, udisks2, adwaita-icon-theme
 Suggests: gstreamer1.0-libav
 Maintainer: AidyC Solutions <noreply@github.com>
 Description: Explorador de archivos ligero y moderno (GTK 3)

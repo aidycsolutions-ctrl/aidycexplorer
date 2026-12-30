@@ -1,5 +1,7 @@
 //! AidyCExplorer: explorador de archivos ligero para GTK 3.
 
+mod archives;
+mod disks;
 mod fs;
 mod mime;
 mod player;
