@@ -7,7 +7,8 @@
 #
 # Para una versión nueva, sube version en Cargo.toml y haz
 # commit antes. El .deb y el .tar.gz solo sirven en sistemas con una glibc igual o
-# más nueva que la de este equipo (ver build-dist.sh). AidyCOS instala lo que haya en main de este repositorio.
+# más nueva que la de este equipo (ver build-dist.sh). AidyCOS instala el .tar.gz de
+# la última release: con --sin-release, sus equipos no reciben los cambios.
 set -euo pipefail
 
 REPO="aidycsolutions-ctrl/aidycexplorer"
