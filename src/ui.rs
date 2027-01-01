@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gtk::gdk::{DragAction, Key, ModifierType};
 use gtk::gdk_pixbuf::Pixbuf;
@@ -26,6 +26,8 @@ use crate::settings::{self, Section};
 use crate::sizes::FolderSizer;
 use crate::wallpaper;
 
+/// Archivos copiados o cortados en otra app; el primero dice cuál de las dos cosas.
+const COPIED_FILES: [&str; 2] = ["x-special/gnome-copied-files", "text/uri-list"];
 const LIST_ICON: i32 = 24;
 const ICON_VIEW_SIZE: i32 = 64;
 const THUMB_SIZE: i32 = 80;
@@ -67,14 +69,41 @@ enum Sort {
     Size,
     Kind,
     Mtime,
+    /// Sin columna: se elige en el menú.
+    Created,
 }
 
 /// Cómo se escribe cada orden en las preferencias.
-const SORT_NAMES: [(Sort, &str); 4] = [
+const SORT_NAMES: [(Sort, &str); 5] = [
     (Sort::Name, "name"),
     (Sort::Size, "size"),
     (Sort::Kind, "kind"),
     (Sort::Mtime, "mtime"),
+    (Sort::Created, "created"),
+];
+
+/// «Ordenar por ▸»: texto, orden y si va al revés. Cada pareja va separada.
+const SORT_MENU: [[(&str, Sort, bool); 2]; 5] = [
+    [
+        ("Nombre (A-Z)", Sort::Name, false),
+        ("Nombre (Z-A)", Sort::Name, true),
+    ],
+    [
+        ("Modificación (lo más reciente primero)", Sort::Mtime, true),
+        ("Modificación (lo más antiguo primero)", Sort::Mtime, false),
+    ],
+    [
+        ("Creación (lo más reciente primero)", Sort::Created, true),
+        ("Creación (lo más antiguo primero)", Sort::Created, false),
+    ],
+    [
+        ("Tamaño (lo más grande primero)", Sort::Size, true),
+        ("Tamaño (lo más pequeño primero)", Sort::Size, false),
+    ],
+    [
+        ("Tipo (A-Z)", Sort::Kind, false),
+        ("Tipo (Z-A)", Sort::Kind, true),
+    ],
 ];
 
 /// Pasado este tiempo, otra letra empieza un filtro nuevo.
@@ -235,6 +264,30 @@ pub fn run(argument: Option<&OsStr>) {
     explorer.window.present();
     explorer.focus_view();
     main.run();
+}
+
+/// Los archivos que otra app tiene en el portapapeles y si los cortó; nada si es otra cosa.
+async fn copied_elsewhere() -> Result<(Vec<PathBuf>, bool), glib::Error> {
+    let clipboard = display().clipboard();
+    let formats = clipboard.formats();
+    if !COPIED_FILES
+        .iter()
+        .any(|kind| formats.contain_mime_type(kind))
+    {
+        return Ok(Default::default());
+    }
+    let (stream, _) = clipboard
+        .read_future(&COPIED_FILES, glib::Priority::DEFAULT)
+        .await?;
+    let content = gio::MemoryOutputStream::new_resizable();
+    let close =
+        gio::OutputStreamSpliceFlags::CLOSE_SOURCE | gio::OutputStreamSpliceFlags::CLOSE_TARGET;
+    content
+        .splice_future(&stream, close, glib::Priority::DEFAULT)
+        .await?;
+    Ok(fs::parse_copied(&String::from_utf8_lossy(
+        &content.steal_as_bytes(),
+    )))
 }
 
 fn display() -> gdk::Display {
@@ -897,20 +950,25 @@ impl Explorer {
             self.icons_mode_button.set_active(icons);
             self.details_button.set_active(self.details_wanted.get());
             self.hidden_button.set_active(read("hidden", false));
-            let column = self
-                .columns
-                .iter()
-                .find(|(sort, _)| *sort == self.sort.get());
-            let order = if self.sort_desc.get() {
-                gtk::SortType::Descending
-            } else {
-                gtk::SortType::Ascending
-            };
-            self.list_view
-                .sort_by_column(column.map(|(_, column)| column), order);
+            self.mark_sort();
         });
         self.attach_model();
         keys.string(settings::VIEW, "folder").ok().map(Into::into)
+    }
+
+    /// Pone la flecha en la cabecera por la que se ordena; `Created` no tiene.
+    fn mark_sort(&self) {
+        let column = self
+            .columns
+            .iter()
+            .find(|(sort, _)| *sort == self.sort.get());
+        let order = if self.sort_desc.get() {
+            gtk::SortType::Descending
+        } else {
+            gtk::SortType::Ascending
+        };
+        self.list_view
+            .sort_by_column(column.map(|(_, column)| column), order);
     }
 
     /// Se guarda en cada cambio, para que un apagón o un cierre brusco no pierda nada.
@@ -1014,6 +1072,7 @@ impl Explorer {
                     || text_cell(0.0),
                     |_, entry, _, cell| write(cell, &fs::friendly_mtime(entry.mtime)),
                 ),
+                Sort::Created => continue,
             };
             column.set_factory(Some(&factory));
         }
@@ -1463,7 +1522,10 @@ impl Explorer {
             self,
             move |gesture, _, x, y| {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
-                this.select_under(x, y);
+                // Sobre el fondo, el menú es el de la carpeta y no el de lo seleccionado.
+                if this.select_under(x, y).is_none() {
+                    this.selection.unselect_all();
+                }
                 this.popup(x, y);
             }
         ));
@@ -2399,6 +2461,13 @@ impl Explorer {
                     String::new(),
                 ),
                 Sort::Mtime => (entry.mtime, String::new()),
+                Sort::Created => (
+                    entry
+                        .created
+                        .and_then(|date| date.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |age| age.as_secs() as i64),
+                    String::new(),
+                ),
                 Sort::Kind => (
                     0,
                     format!(
@@ -3307,16 +3376,44 @@ impl Explorer {
             self.error("No se puede pegar en la papelera");
             return;
         }
-        let (paths, cut) = self.clipboard.borrow().clone();
-        if paths.is_empty() {
+        let folder = self.folder();
+        if display().clipboard().is_local() {
+            let (paths, cut) = self.clipboard.borrow().clone();
+            if cut {
+                self.clipboard.take();
+            }
+            self.paste_into(&folder, &paths, cut);
             return;
         }
-        if cut {
-            self.clipboard.take();
+        // Lo último lo copió otra app, u otra ventana: lo de aquí ya no vale.
+        self.clipboard.take();
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            match copied_elsewhere().await {
+                Ok((paths, cut)) => this.paste_into(&folder, &paths, cut),
+                Err(error) => this.error(&format!("No se pudo leer el portapapeles: {error}")),
+            }
+        });
+    }
+
+    fn paste_into(self: &Rc<Self>, folder: &Path, paths: &[PathBuf], cut: bool) {
+        if paths.is_empty() {
+            self.status.set_text("No hay archivos en el portapapeles");
+            return;
         }
-        let folder = self.folder();
         let operation = if cut { fs::move_entry } else { fs::copy_entry };
-        self.for_each(&paths, |path| operation(path, &folder));
+        self.for_each(paths, |path| operation(path, folder));
+    }
+
+    fn can_paste(&self) -> bool {
+        let clipboard = display().clipboard();
+        if clipboard.is_local() {
+            return !self.clipboard.borrow().0.is_empty();
+        }
+        let formats = clipboard.formats();
+        COPIED_FILES
+            .iter()
+            .any(|kind| formats.contain_mime_type(kind))
     }
 
     /// Aplica la operación a cada archivo, recarga y muestra juntos los errores.
@@ -3879,7 +3976,7 @@ impl Explorer {
                 edit.push(("Cortar", Self::cut, "<Control>x"));
                 edit.push(("Copiar ruta", Self::copy_path, ""));
             }
-            if !self.clipboard.borrow().0.is_empty() {
+            if self.can_paste() {
                 edit.push(("Pegar", Self::paste, "<Control>v"));
             }
             if rows.len() == 1 {
@@ -3941,7 +4038,52 @@ impl Explorer {
                 }
             }
         }
+        if rows.is_empty() {
+            self.sort_submenu(&menu);
+        }
         self.show_menu(menu, &self.view_stack, x, y);
+    }
+
+    /// «Ordenar por ▸», con el orden actual marcado.
+    fn sort_submenu(self: &Rc<Self>, menu: &ContextMenu) {
+        let current = SORT_MENU
+            .iter()
+            .flatten()
+            .position(|(_, sort, desc)| (*sort, *desc) == (self.sort.get(), self.sort_desc.get()))
+            .map_or(-1, |index| index as i32);
+        let entry = gio::SimpleAction::new_stateful(
+            "sort",
+            Some(glib::VariantTy::INT32),
+            &current.to_variant(),
+        );
+        entry.connect_activate(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_, chosen| {
+                let chosen = chosen.and_then(|index| index.get::<i32>());
+                let Some((_, sort, desc)) =
+                    chosen.and_then(|index| SORT_MENU.as_flattened().get(index as usize))
+                else {
+                    return;
+                };
+                this.sort.set(*sort);
+                this.sort_desc.set(*desc);
+                this.sync(|| this.mark_sort());
+                this.reload();
+            }
+        ));
+        menu.actions.add_action(&entry);
+        let submenu = gio::Menu::new();
+        let mut index = 0;
+        for pair in SORT_MENU {
+            let group = gio::Menu::new();
+            for (label, ..) in pair {
+                group.append(Some(label), Some(&format!("menu.sort({index})")));
+                index += 1;
+            }
+            submenu.append_section(None, &group);
+        }
+        menu.group.append_submenu(Some("Ordenar por"), &submenu);
     }
 
     fn show_menu(&self, menu: ContextMenu, widget: &impl IsA<gtk::Widget>, x: f64, y: f64) {

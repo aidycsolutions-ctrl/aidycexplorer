@@ -7,6 +7,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use gtk::gio::{self, prelude::*};
 use gtk::glib;
@@ -26,6 +27,8 @@ pub struct DirEntry {
     pub is_dir: bool,
     pub size: u64,
     pub mtime: i64,
+    /// Fecha de creación, o la de modificación si el disco no la guarda.
+    pub created: Option<SystemTime>,
     /// De dónde vino, si está en la papelera.
     pub origin: Option<PathBuf>,
     /// Icono propio de la carpeta: un nombre del tema o la ruta de una imagen.
@@ -230,6 +233,7 @@ fn entry_for(path: PathBuf, origin: Option<PathBuf>) -> DirEntry {
         icon: if is_dir { folder_icon(&path) } else { None },
         size: info.as_ref().map_or(0, |info| info.len()),
         mtime: info.as_ref().map_or(0, |info| info.mtime()),
+        created: info.and_then(|info| info.created().or_else(|_| info.modified()).ok()),
         path,
         origin,
     }
@@ -715,6 +719,14 @@ pub fn uri_of(path: &Path) -> String {
     gio::File::for_path(path).uri().into()
 }
 
+/// Lo que otra app dejó en el portapapeles, en cualquiera de los dos formatos: las rutas
+/// y si las cortó. El de GNOME lleva «copy» o «cut» en la primera línea.
+pub fn parse_copied(text: &str) -> (Vec<PathBuf>, bool) {
+    let lines: Vec<&str> = text.lines().collect();
+    let cut = lines.first().is_some_and(|line| line.trim() == "cut");
+    (paths_from_uris(&lines), cut)
+}
+
 /// Rutas locales de un text/uri-list; el resto de esquemas se ignora.
 pub fn paths_from_uris<S: AsRef<str>>(uris: &[S]) -> Vec<PathBuf> {
     uris.iter()
@@ -886,6 +898,22 @@ mod tests {
     }
 
     #[test]
+    fn created_is_not_the_modification_date() {
+        let dir = scratch("created");
+        let file = fs::File::create(dir.join("a")).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        // Hay discos que no guardan la fecha de creación.
+        let expected = file.metadata().unwrap().created();
+        let entry = &list_directory(&dir, false).unwrap()[0];
+        assert_eq!(entry.mtime, 0);
+        assert_eq!(
+            entry.created,
+            Some(expected.unwrap_or(SystemTime::UNIX_EPOCH))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn folder_icon_keeps_the_rest_of_the_file() {
         let dir = scratch("icon");
         let file = dir.join(".directory");
@@ -1014,5 +1042,17 @@ mod tests {
             paths_from_uris(&uris),
             [Path::new("/a b"), Path::new("/c"), Path::new("/d")]
         );
+        let found = |text| parse_copied(text);
+        let (a, b) = (PathBuf::from("/a b"), PathBuf::from("/b"));
+        assert_eq!(
+            found("# nota\r\nfile:///a%20b\r\nfile:///b\r\n"),
+            (vec![a.clone(), b.clone()], false)
+        );
+        assert_eq!(
+            found("cut\nfile:///a%20b\nfile:///b"),
+            (vec![a.clone(), b], true)
+        );
+        assert_eq!(found("copy\nfile:///a%20b"), (vec![a], false));
+        assert_eq!(found(""), (vec![], false));
     }
 }

@@ -5,6 +5,7 @@ funciona en cualquier distribución y se distribuye por separado.
 
 - Lugares habituales (inicio, escritorio, documentos, descargas) y discos montados.
 - Copiar, cortar, pegar, renombrar, carpeta nueva (`Ctrl+Mayús+N`) y papelera.
+- Pegar lo copiado o cortado en otra app o en otra ventana, y al revés.
 - Copiar la ruta de un archivo o carpeta con clic derecho → Copiar ruta.
 - Poner una imagen (png, jpg o webp) como fondo de pantalla: clic derecho → Poner como fondo de
   pantalla. Funciona en AidyCOS (lo guarda Jugoo), GNOME, KDE Plasma, Xfce, Cinnamon, MATE, LXQt y
@@ -15,6 +16,8 @@ funciona en cualquier distribución y se distribuye por separado.
   para escribir una ruta.
 - Vista de lista (nombre, tamaño, tipo, fecha) o iconos grandes (`Ctrl+1` / `Ctrl+2`);
   clic en una cabecera para ordenar.
+- Ordenar por nombre (A-Z o Z-A), modificación, creación, tamaño o tipo: clic derecho en el fondo
+  de la carpeta → Ordenar por. El orden elegido vale para todas las carpetas y se recuerda.
 - Pulsa una letra y solo se ve lo que empieza por ella; escribe varias seguidas para afinar
   («fac»). `Intro` abre la primera, `Retroceso` borra una letra y `Esc` vuelve a mostrar todo.
 - Panel de detalles a la derecha con previsualización de imágenes, datos del archivo y
